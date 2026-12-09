@@ -1,3 +1,4 @@
+import ctypes
 import sys
 import os
 import time
@@ -58,6 +59,133 @@ from backtest_engine import (
     scan_live_demo_market,
 )
 from ai_learner import AISelfLearningEngine
+
+
+def _detect_low_spec_machine() -> bool:
+    """
+    Tự động nhận diện máy cấu hình yếu / Laptop tiết kiệm điện / VPS ít nhân hoặc chạy qua Remote Desktop (RDP):
+    - Số luồng CPU <= 4, hoặc RAM vật lý <= 6.2 GB, hoặc đang kết nối phiên RDP từ xa.
+    """
+    try:
+        cores = os.cpu_count() or 2
+        if cores <= 4:
+            return True
+    except Exception:
+        return True
+
+    if sys.platform == "win32":
+        try:
+            # SM_REMOTESESSION = 0x1000 (Đang điều khiển qua Remote Desktop / VPS)
+            if ctypes.windll.user32.GetSystemMetrics(0x1000) != 0:
+                return True
+        except Exception:
+            pass
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            mem = MEMORYSTATUSEX()
+            mem.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            fn_mem = k32.GlobalMemoryStatusEx
+            fn_mem.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+            fn_mem.restype = ctypes.c_int
+            if fn_mem(ctypes.byref(mem)):
+                total_gb = float(mem.ullTotalPhys) / (1024.0 ** 3)
+                if total_gb <= 6.2:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+class LiveScanWorker(QThread):
+    """
+    Luồng chạy ngầm chuyên biệt cho Chu Kỳ Quét Live MT5 & Radar Offline (5 giây/lần):
+    - Giải phóng 100% Main Qt UI Thread khỏi mọi lệnh IPC MetaTrader5, tính toán chỉ báo Pandas & chấm điểm AI 18D.
+    - Chống chồng chéo (Non-Overlapping): Nếu máy yếu chưa xử lý xong chu kỳ trước, chu kỳ sau tự nhường nhịp, không bao giờ gây nghẽn hàng đợi.
+    """
+
+    finished_signal = Signal(dict)
+
+    def __init__(
+        self,
+        engine: MT5TradingEngine,
+        config: BotConfig,
+        symbols_snapshot: list,
+        auto_execute: bool,
+        user_manually_disconnected: bool,
+        log_full_report: bool = False,
+        allow_network_fetch: bool = False,
+    ):
+        super().__init__()
+        self.engine = engine
+        self.config = config
+        self.symbols_snapshot = list(symbols_snapshot)
+        self.auto_execute = bool(auto_execute)
+        self.user_manually_disconnected = bool(user_manually_disconnected)
+        self.log_full_report = bool(log_full_report)
+        self.allow_network_fetch = bool(allow_network_fetch)
+
+    def run(self):
+        payload = {
+            "connected": False,
+            "newly_connected": False,
+            "lost_connection": False,
+            "summary": None,
+            "positions": [],
+            "scan_rows": [],
+            "cycle": 0,
+            "now_str": datetime.datetime.now().strftime("%H:%M:%S"),
+            "log_full_report": self.log_full_report,
+        }
+        try:
+            if not self.user_manually_disconnected and not self.engine.connected:
+                if self.engine.ensure_connected(quiet=True):
+                    payload["newly_connected"] = True
+
+            if not self.engine.connected:
+                rows = scan_live_demo_market(
+                    self.symbols_snapshot,
+                    self.config,
+                    allow_network_fetch=self.allow_network_fetch,
+                )
+                payload["scan_rows"] = rows
+                self.finished_signal.emit(payload)
+                return
+
+            summary = self.engine.get_account_summary()
+            if summary is None and not self.user_manually_disconnected:
+                if not self.engine.ensure_connected(quiet=True):
+                    payload["lost_connection"] = True
+                    self.finished_signal.emit(payload)
+                    return
+                summary = self.engine.get_account_summary()
+
+            positions = self.engine.manage_open_positions()
+            scan_rows = self.engine.scan_and_trade(
+                auto_execute=self.auto_execute,
+                log_full_report=self.log_full_report,
+            )
+            payload["connected"] = True
+            payload["summary"] = summary
+            payload["positions"] = list(positions or [])
+            payload["scan_rows"] = list(scan_rows or [])
+            payload["cycle"] = int(getattr(self.engine, "scan_cycle_count", 0))
+            payload["now_str"] = datetime.datetime.now().strftime("%H:%M:%S")
+        except Exception:
+            pass
+        self.finished_signal.emit(payload)
 
 
 class BacktestWorker(QThread):
@@ -195,13 +323,25 @@ QTextEdit {
 
 
 class MT5AutoTraderWindow(QMainWindow):
+    engine_log_signal = Signal(str)
+    engine_new_data_signal = Signal()
+
     def __init__(self, auth_manager: AuthAndServerSyncManager = None):
         super().__init__()
         self.auth_manager = auth_manager if auth_manager is not None else AuthAndServerSyncManager()
+        self._low_spec_mode = _detect_low_spec_machine()
         self._ping_worker = None
+        self._live_scan_worker = None
+        self._pending_manual_inspect = False
         self._manual_ping_notify = False
         self._auth_lock_dialog_open = False
         self._last_positions_cache = []
+        self._last_summary_cache = None
+        self._tab2_scanner_dirty = False
+        self._tab2_positions_dirty = False
+        self._last_scan_report_body = None
+        self.engine_log_signal.connect(self._append_log_ui_slot)
+        self.engine_new_data_signal.connect(self._on_mt5_new_data_ui_slot)
         self.setWindowTitle(
             "👑 APEX SNIPER VIP (Bản Cá Nhân) | Lãi Kép Tự Động Exness Real & Bắn Tỉa Đa Khung"
         )
@@ -247,7 +387,7 @@ class MT5AutoTraderWindow(QMainWindow):
 
         self.heartbeat_timer = QTimer(self)
         self.heartbeat_timer.timeout.connect(self.update_live_heartbeat_banner)
-        self.heartbeat_timer.start(1000)
+        self.heartbeat_timer.start(2000 if self._low_spec_mode else 1000)
 
         self.server_ping_timer = QTimer(self)
         self.server_ping_timer.timeout.connect(self._trigger_server_ping)
@@ -539,6 +679,7 @@ class MT5AutoTraderWindow(QMainWindow):
         self._build_tab_backtest()
         self._build_tab_live_mt5()
         self._build_tab_ai_and_settings()
+        self.tabs.currentChanged.connect(self._on_active_tab_changed)
 
     # -------------------------------------------------------------------------
     # TAB 1: BACKTEST LÃI KÉP & TỔNG HỢP SIÊU PHƯƠNG PHÁP AI
@@ -1123,6 +1264,8 @@ class MT5AutoTraderWindow(QMainWindow):
         l_layout = QVBoxLayout(log_group)
         self.txt_log = QTextEdit()
         self.txt_log.setReadOnly(True)
+        # Giới hạn tối đa 400 khối dòng nhật ký để chống rò rỉ RAM khi treo máy/VPS 24/7 nhiều tuần liên tục
+        self.txt_log.document().setMaximumBlockCount(400)
         l_layout.addWidget(self.txt_log)
         self.bottom_splitter.addWidget(log_group)
 
@@ -1561,8 +1704,8 @@ class MT5AutoTraderWindow(QMainWindow):
     def on_click_sync_live_candles_only(self):
         if self.engine.connected:
             self.engine._resolve_symbols()
-        self.engine.ai_engine = AISelfLearningEngine()
-        self.on_timer_tick()
+        self.engine.ai_engine.reload_if_disk_changed()
+        self.on_timer_tick(force_full_report=True)
         self.append_log("🔄 Đã đồng bộ dữ liệu nến Live & quét lại Radar trực tiếp!")
 
     def on_sensitivity_mode_changed(self):
@@ -1576,7 +1719,7 @@ class MT5AutoTraderWindow(QMainWindow):
         self.on_timer_tick()
 
     def _try_auto_connect_on_startup(self):
-        ok, _ = self.engine.connect()
+        ok, _ = self.engine.connect(silent_fail=True, allow_launch_terminal=False)
         if ok:
             self._auto_sync_capital_if_needed()
             self.lbl_conn_status.setText("🟢 ĐÃ KẾT NỐI EXNESS MT5")
@@ -1601,7 +1744,8 @@ class MT5AutoTraderWindow(QMainWindow):
                 "ℹ️ Chưa thấy MetaTrader 5 mở sẵn ➔ Đang tự động chờ MT5 mở để tự kết nối & khôi phục Auto Trade..."
             )
             self.on_timer_tick()
-            self.scan_timer.start(max(2, self.config.scan_interval_sec) * 1000)
+            offline_sec = max(8, self.config.scan_interval_sec) if self._low_spec_mode else max(3, self.config.scan_interval_sec)
+            self.scan_timer.start(offline_sec * 1000)
             self.update_live_heartbeat_banner()
             self._schedule_incremental_single_backtest(force_run=True, custom_reason="Khởi tạo chỉ số chuẩn ban đầu")
 
@@ -1609,6 +1753,7 @@ class MT5AutoTraderWindow(QMainWindow):
         summary = self.engine.get_account_summary()
         if not summary:
             return
+        self._last_summary_cache = dict(summary)
         bal = float(summary["balance"])
         if bal <= 0:
             return
@@ -1627,7 +1772,31 @@ class MT5AutoTraderWindow(QMainWindow):
             if hasattr(self, "_update_strategy_badge"):
                 self._update_strategy_badge()
 
+    @staticmethod
+    def _set_stylesheet_if_changed(widget: QWidget, css: str):
+        if widget is None:
+            return
+        if getattr(widget, "_cached_qss_str", None) == css:
+            return
+        widget._cached_qss_str = css
+        widget.setStyleSheet(css)
+
+    @staticmethod
+    def _set_text_if_changed(widget: QLabel, text: str):
+        if widget is None:
+            return
+        if getattr(widget, "_cached_txt_str", None) == text:
+            return
+        widget._cached_txt_str = text
+        widget.setText(text)
+
     def append_log(self, text: str):
+        if QThread.currentThread() != self.thread():
+            self.engine_log_signal.emit(str(text))
+            return
+        self._append_log_ui_slot(str(text))
+
+    def _append_log_ui_slot(self, text: str):
         if not hasattr(self, "txt_log"):
             return
         sb = self.txt_log.verticalScrollBar()
@@ -1647,6 +1816,9 @@ class MT5AutoTraderWindow(QMainWindow):
             sb.setValue(prev_val)
 
     def _set_text_preserve_scroll(self, widget: QTextEdit, text: str):
+        if getattr(widget, "_cached_plain_text", None) == text:
+            return
+        widget._cached_plain_text = text
         sb = widget.verticalScrollBar()
         prev_val = sb.value()
         widget.setPlainText(text)
@@ -2414,7 +2586,13 @@ class MT5AutoTraderWindow(QMainWindow):
         self.append_log("💾 Đã lưu cấu hình, áp dụng Luật Quỹ / Sàn và đồng bộ tức thì sang Backtest & Live MT5!")
 
     def on_mt5_new_data_event(self):
-        self.refresh_ai_brain_ui()
+        if QThread.currentThread() != self.thread():
+            self.engine_new_data_signal.emit()
+            return
+        self._on_mt5_new_data_ui_slot()
+
+    def _on_mt5_new_data_ui_slot(self):
+        self.refresh_ai_brain_ui(reload_from_disk=True)
         self._update_strategy_badge()
 
     def _update_ai_command_center_widgets(self, veto_cnt: int = 0, saved_r: float = 0.0, override_rules: list = None):
@@ -2547,21 +2725,24 @@ class MT5AutoTraderWindow(QMainWindow):
         self._refresh_live_ai_advisor_banner()
 
     def refresh_ai_brain_ui(self, reload_from_disk: bool = True):
-        if reload_from_disk or not getattr(self.engine, "ai_engine", None):
+        if not getattr(self.engine, "ai_engine", None):
             self.engine.ai_engine = AISelfLearningEngine()
+        elif reload_from_disk:
+            self.engine.ai_engine.reload_if_disk_changed()
         samples = self.engine.ai_engine.state.get("total_samples_learned", 0)
         gen = self.engine.ai_engine.state.get("generation", 1)
         if hasattr(self, "lbl_ai_stats"):
-            self.lbl_ai_stats.setText(
+            self._set_text_if_changed(
+                self.lbl_ai_stats,
                 f"🧠 Thế hệ AI: Gen #{gen}  |  Đã học tích lũy: {samples:,} mẫu thực tế  |  "
-                f"Nguồn: {self.last_data_source} ({datetime.datetime.now().strftime('%H:%M:%S')})"
+                f"Nguồn: {self.last_data_source} ({datetime.datetime.now().strftime('%H:%M:%S')})",
             )
         self._update_ai_command_center_widgets()
 
     def sync_all_data_and_ui(self, force_refresh: bool = True):
         if self.engine.connected:
             self.engine._resolve_symbols()
-        self.engine.ai_engine = AISelfLearningEngine()
+        self.engine.ai_engine.reload_if_disk_changed()
         self.on_timer_tick()
         self._schedule_incremental_single_backtest(force_run=bool(force_refresh))
 
@@ -2900,7 +3081,7 @@ class MT5AutoTraderWindow(QMainWindow):
             return
         self.last_data_source = res.get("data_source", "Exness MT5 Live")
         self.last_updated_at = res.get("updated_at", datetime.datetime.now().strftime("%H:%M:%S"))
-        self.engine.ai_engine = AISelfLearningEngine()
+        self.engine.ai_engine.reload_if_disk_changed()
         gen = res.get("ai_generation", 1)
 
         label_period = self._format_horizon_label(days, random_window=random_window)
@@ -3271,105 +3452,107 @@ class MT5AutoTraderWindow(QMainWindow):
 
         if hasattr(self, "lbl_global_ai_hint"):
             if has_cfg_up:
-                self.lbl_global_ai_hint.setStyleSheet(
+                self._set_stylesheet_if_changed(
+                    self.lbl_global_ai_hint,
                     "background-color: #451a03; color: #fde047; border: 1px solid #fbbf24; "
-                    "border-radius: 5px; padding: 3px 10px; font-size: 12px;"
+                    "border-radius: 5px; padding: 3px 10px; font-size: 12px;",
                 )
             elif mode == "READY":
-                self.lbl_global_ai_hint.setStyleSheet(
+                self._set_stylesheet_if_changed(
+                    self.lbl_global_ai_hint,
                     "background-color: #052e16; color: #a7f3d0; border: 1px solid #22c55e; "
-                    "border-radius: 5px; padding: 3px 10px; font-size: 12px;"
+                    "border-radius: 5px; padding: 3px 10px; font-size: 12px;",
                 )
             else:
-                self.lbl_global_ai_hint.setStyleSheet(
+                self._set_stylesheet_if_changed(
+                    self.lbl_global_ai_hint,
                     "background-color: #261c4a; color: #fde047; border: 1px solid #a855f7; "
-                    "border-radius: 5px; padding: 3px 10px; font-size: 12px;"
+                    "border-radius: 5px; padding: 3px 10px; font-size: 12px;",
                 )
-            self.lbl_global_ai_hint.setText(global_hint_html)
+            self._set_text_if_changed(self.lbl_global_ai_hint, global_hint_html)
 
         if not hasattr(self, "live_ai_advisor_frame"):
             return
 
         self._live_ai_banner_mode = mode
         full_html = line1 + ("<br>" + " &nbsp;|&nbsp; ".join(extra_lines) if extra_lines else "")
-        self.lbl_live_ai_advice.setText(full_html)
+        self._set_text_if_changed(self.lbl_live_ai_advice, full_html)
 
         if mode == "READY":
-            self.live_ai_advisor_frame.setStyleSheet(
-                "QFrame { background-color: #052e16; border: 2px solid #22c55e; border-radius: 9px; padding: 5px 10px; }"
+            self._set_stylesheet_if_changed(
+                self.live_ai_advisor_frame,
+                "QFrame { background-color: #052e16; border: 2px solid #22c55e; border-radius: 9px; padding: 5px 10px; }",
             )
-            self.lbl_live_ai_badge.setText("🔥 AI KHUYẾN NGHỊ\nĐỦ CHUẨN VÀO!")
-            self.lbl_live_ai_badge.setStyleSheet(
+            self._set_text_if_changed(self.lbl_live_ai_badge, "🔥 AI KHUYẾN NGHỊ\nĐỦ CHUẨN VÀO!")
+            self._set_stylesheet_if_changed(
+                self.lbl_live_ai_badge,
                 "background-color: #065f46; color: #fde047; border: 1px solid #4ade80; "
-                "border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: bold;"
+                "border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: bold;",
             )
         elif mode == "VETO":
-            self.live_ai_advisor_frame.setStyleSheet(
-                "QFrame { background-color: #2c1206; border: 2px solid #f97316; border-radius: 9px; padding: 5px 10px; }"
+            self._set_stylesheet_if_changed(
+                self.live_ai_advisor_frame,
+                "QFrame { background-color: #2c1206; border: 2px solid #f97316; border-radius: 9px; padding: 5px 10px; }",
             )
-            self.lbl_live_ai_badge.setText("🛡️ AI CHẶN BẪY\nBẢO VỆ VỐN!")
-            self.lbl_live_ai_badge.setStyleSheet(
+            self._set_text_if_changed(self.lbl_live_ai_badge, "🛡️ AI CHẶN BẪY\nBẢO VỆ VỐN!")
+            self._set_stylesheet_if_changed(
+                self.lbl_live_ai_badge,
                 "background-color: #9a3412; color: #fef08a; border: 1px solid #fb923c; "
-                "border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: bold;"
+                "border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: bold;",
             )
         else:
             bd_col = "#fbbf24" if has_cfg_up else "#8b5cf6"
             bg_col = "#241a06" if has_cfg_up else "#171130"
-            self.live_ai_advisor_frame.setStyleSheet(
-                f"QFrame {{ background-color: {bg_col}; border: 2px solid {bd_col}; border-radius: 9px; padding: 5px 10px; }}"
+            self._set_stylesheet_if_changed(
+                self.live_ai_advisor_frame,
+                f"QFrame {{ background-color: {bg_col}; border: 2px solid {bd_col}; border-radius: 9px; padding: 5px 10px; }}",
             )
-            self.lbl_live_ai_badge.setText("🔔 CÓ GỢI Ý AI\nCẤU HÌNH MỚI!" if has_cfg_up else "🤖 CỐ VẤN AI LIVE\n⚡ GỢI Ý TRỰC TIẾP")
-            self.lbl_live_ai_badge.setStyleSheet(
+            self._set_text_if_changed(
+                self.lbl_live_ai_badge,
+                "🔔 CÓ GỢI Ý AI\nCẤU HÌNH MỚI!" if has_cfg_up else "🤖 CỐ VẤN AI LIVE\n⚡ GỢI Ý TRỰC TIẾP",
+            )
+            self._set_stylesheet_if_changed(
+                self.lbl_live_ai_badge,
                 "background-color: #78350f; color: #fde047; border: 1px solid #fbbf24; border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: bold;"
                 if has_cfg_up
-                else "background-color: #4c1d95; color: #fde047; border: 1px solid #c084fc; border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: bold;"
+                else "background-color: #4c1d95; color: #fde047; border: 1px solid #c084fc; border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: bold;",
             )
 
         if has_cfg_up:
             self.btn_live_ai_action.setText("✨ Áp Dụng Gợi Ý Cấu Hình AI")
-            self.btn_live_ai_action.setStyleSheet(
+            self._set_stylesheet_if_changed(
+                self.btn_live_ai_action,
                 "background-color: #d97706; color: #ffffff; font-weight: bold; font-size: 12px; "
-                "padding: 9px 14px; border-radius: 7px; border: 2px solid #fde047;"
+                "padding: 9px 14px; border-radius: 7px; border: 2px solid #fde047;",
             )
         else:
             self.btn_live_ai_action.setText("📌 Ghim Phân Tích AI Top #1")
-            self.btn_live_ai_action.setStyleSheet(
+            self._set_stylesheet_if_changed(
+                self.btn_live_ai_action,
                 "background-color: #6d28d9; color: #fde047; font-weight: bold; font-size: 12px; "
-                "padding: 9px 14px; border-radius: 7px; border: 1px solid #c084fc;"
+                "padding: 9px 14px; border-radius: 7px; border: 1px solid #c084fc;",
             )
 
     def _pulse_ai_suggestion_highlights(self):
-        """Hiệu ứng viền sáng nhịp nhàng (giữ nguyên độ dày 2px, không giật layout) khi AI có gợi ý quan trọng"""
-        p = self.heartbeat_pulse_toggle
+        """
+        Giữ viền nổi bật sắc nét theo trạng thái nhưng KHÔNG gọi lại setStyleSheet mỗi giây lên QFrame cha
+        (loại bỏ 100% chi phí re-parse QSS & vẽ lại toàn khung gây giật trên máy cấu hình yếu / VPS RDP).
+        """
         has_up = bool(self._latest_recommendation and self._latest_recommendation.get("has_upgrade"))
         if has_up and hasattr(self, "rec_frame"):
             grade = str(self._latest_recommendation.get("grade", "GOOD")).upper()
             bg = "#3b0a0a" if grade == "CAUTION" else "#2b1c04"
-            bd = ("#fde047" if p else "#d97706") if grade != "CAUTION" else ("#fca5a5" if p else "#ef4444")
-            self.rec_frame.setStyleSheet(
-                f"QFrame {{ background-color: {bg}; border: 2px solid {bd}; border-radius: 9px; padding: 4px 10px; }}"
+            bd = "#fde047" if grade != "CAUTION" else "#f87171"
+            self._set_stylesheet_if_changed(
+                self.rec_frame,
+                f"QFrame {{ background-color: {bg}; border: 2px solid {bd}; border-radius: 9px; padding: 4px 10px; }}",
             )
-        mode = getattr(self, "_live_ai_banner_mode", "SCAN")
-        if hasattr(self, "live_ai_advisor_frame"):
-            if mode == "READY":
-                bd_l = "#4ade80" if p else "#16a34a"
-                self.live_ai_advisor_frame.setStyleSheet(
-                    f"QFrame {{ background-color: #052e16; border: 2px solid {bd_l}; border-radius: 9px; padding: 5px 10px; }}"
-                )
-            elif mode == "VETO":
-                bd_l = "#fdba74" if p else "#ea580c"
-                self.live_ai_advisor_frame.setStyleSheet(
-                    f"QFrame {{ background-color: #2c1206; border: 2px solid {bd_l}; border-radius: 9px; padding: 5px 10px; }}"
-                )
-            elif has_up:
-                bd_l = "#fde047" if p else "#d97706"
-                self.live_ai_advisor_frame.setStyleSheet(
-                    f"QFrame {{ background-color: #241a06; border: 2px solid {bd_l}; border-radius: 9px; padding: 5px 10px; }}"
-                )
 
     def update_live_heartbeat_banner(self):
-        """Cập nhật thanh nhịp tim mỗi 1 giây để người dùng luôn thấy rõ tool đang sống, đang quét & lý do Vào/Chờ lệnh"""
+        """Cập nhật thanh nhịp tim siêu nhẹ (0ms CSS re-parse; tự nghỉ khi cửa sổ thu nhỏ Minimize)"""
         if not hasattr(self, "lbl_heartbeat_status"):
+            return
+        if self.isMinimized() or not self.isVisible():
             return
         self.heartbeat_pulse_toggle = not self.heartbeat_pulse_toggle
         self._pulse_ai_suggestion_highlights()
@@ -3377,12 +3560,17 @@ class MT5AutoTraderWindow(QMainWindow):
 
         if not self.engine.connected:
             dot = "🟡" if self.heartbeat_pulse_toggle else "⚪"
-            self.heartbeat_frame.setStyleSheet(
-                "background-color: #1e1b4b; border: 1px solid #6366f1; border-radius: 6px; padding: 3px 10px;"
+            self._set_stylesheet_if_changed(
+                self.heartbeat_frame,
+                "background-color: #1e1b4b; border: 1px solid #6366f1; border-radius: 6px; padding: 3px 10px;",
             )
-            self.lbl_heartbeat_status.setStyleSheet("font-size: 12px; font-weight: bold; color: #a5b4fc; border: none;")
-            self.lbl_heartbeat_status.setText(
-                f"{dot} CHẾ ĐỘ OFFLINE / BACKTEST — Chưa kết nối MT5 (Bấm [🔌 Kết Nối MT5] góc trên để quét nến trực tiếp)"
+            self._set_stylesheet_if_changed(
+                self.lbl_heartbeat_status,
+                "font-size: 12px; font-weight: bold; color: #a5b4fc; border: none;",
+            )
+            self._set_text_if_changed(
+                self.lbl_heartbeat_status,
+                f"{dot} CHẾ ĐỘ OFFLINE / BACKTEST — Chưa kết nối MT5 (Bấm [🔌 Kết Nối MT5] góc trên để quét nến trực tiếp)",
             )
             return
 
@@ -3410,37 +3598,48 @@ class MT5AutoTraderWindow(QMainWindow):
 
         if self.auto_trading_enabled:
             dot = "🟢" if self.heartbeat_pulse_toggle else "✨"
-            self.heartbeat_frame.setStyleSheet(
-                "background-color: #052e16; border: 1px solid #22c55e; border-radius: 6px; padding: 3px 10px;"
+            self._set_stylesheet_if_changed(
+                self.heartbeat_frame,
+                "background-color: #052e16; border: 1px solid #22c55e; border-radius: 6px; padding: 3px 10px;",
             )
-            self.lbl_heartbeat_status.setStyleSheet("font-size: 12px; font-weight: bold; color: #4ade80; border: none;")
-            self.lbl_heartbeat_status.setText(
+            self._set_stylesheet_if_changed(
+                self.lbl_heartbeat_status,
+                "font-size: 12px; font-weight: bold; color: #4ade80; border: none;",
+            )
+            self._set_text_if_changed(
+                self.lbl_heartbeat_status,
                 f"{dot} ĐANG QUÉT LIVE #{cyc} (Quét tiếp sau {remain_s}s • Lúc {sync_str})  |  "
                 f"🚀 AUTO TRADE: ĐANG BẬT — Sẵn sàng tự vào lệnh (Đang mở: {self.last_open_positions_count}/{self.config.max_open_trades})"
-                f"{top_hint}"
+                f"{top_hint}",
             )
         else:
             dot = "🟠" if self.heartbeat_pulse_toggle else "⏸️"
-            self.heartbeat_frame.setStyleSheet(
-                "background-color: #2e1d05; border: 1px solid #f59e0b; border-radius: 6px; padding: 3px 10px;"
+            self._set_stylesheet_if_changed(
+                self.heartbeat_frame,
+                "background-color: #2e1d05; border: 1px solid #f59e0b; border-radius: 6px; padding: 3px 10px;",
             )
-            self.lbl_heartbeat_status.setStyleSheet("font-size: 12px; font-weight: bold; color: #fbbf24; border: none;")
-            self.lbl_heartbeat_status.setText(
+            self._set_stylesheet_if_changed(
+                self.lbl_heartbeat_status,
+                "font-size: 12px; font-weight: bold; color: #fbbf24; border: none;",
+            )
+            self._set_text_if_changed(
+                self.lbl_heartbeat_status,
                 f"{dot} ĐANG QUÉT RADAR #{cyc} (Quét tiếp sau {remain_s}s • Lúc {sync_str})  |  "
                 f"⚠️ AUTO TRADE ĐANG TẮT — Hãy bấm nút [▶️ BẬT AUTO TRADE] góc trên phải để cho phép vào lệnh!"
-                f"{top_hint}"
+                f"{top_hint}",
             )
 
     def on_scanner_row_clicked(self, row, _col):
         item = self.tbl_scanner.item(row, 0)
         if item:
             self.selected_scanner_symbol = item.text().strip()
-            self._render_scan_decision_report(self.last_scan_rows_cache)
+            self._render_scan_decision_report(self.last_scan_rows_cache, force_refresh_text=True)
 
-    def _render_scan_decision_report(self, rows):
+    def _render_scan_decision_report(self, rows, force_refresh_text: bool = False):
         if not hasattr(self, "txt_scan_report"):
             return
         if not rows:
+            self._last_scan_report_body = ""
             self._set_text_preserve_scroll(self.txt_scan_report, "Chưa có dữ liệu quét cho các cặp tiền đã chọn.")
             return
 
@@ -3515,101 +3714,144 @@ class MT5AutoTraderWindow(QMainWindow):
                     f"Điểm {r.get('score')}/100 | Win ~{r.get('est_winrate', 50.0):.1f}%"
                 )
 
+        body_only = f"{mode_str}|{auto_str}|" + "\n\n".join(blocks[1:])
+        if not force_refresh_text and body_only == self._last_scan_report_body:
+            return
+        self._last_scan_report_body = body_only
         self._set_text_preserve_scroll(self.txt_scan_report, "\n\n".join(blocks))
 
+    def _on_active_tab_changed(self, tab_idx: int):
+        """Khi người dùng mở sang Tab 2 (Live MT5), đồng bộ tức thì bảng Radar & Lệnh Mở đã được quét ngầm"""
+        if tab_idx == 1:
+            if self._tab2_positions_dirty:
+                self._tab2_positions_dirty = False
+                self._populate_positions_table(self._last_positions_cache)
+            if self._tab2_scanner_dirty:
+                self._tab2_scanner_dirty = False
+                self._populate_scanner_table(self.last_scan_rows_cache)
+                self._render_scan_decision_report(self.last_scan_rows_cache, force_refresh_text=False)
+
     def on_manual_inspect_all(self):
-        """Chạy kiểm tra toàn bộ chỉ số, trend, AI, tin tức, vốn & MT5 Algo ngay lập tức và in báo cáo đầy đủ."""
+        """Chạy kiểm tra toàn bộ chỉ số, trend, AI, tin tức, vốn & MT5 Algo trên luồng ngầm không làm đơ UI."""
         self.append_log("🔍 Đang thực hiện kiểm tra chuyên sâu toàn bộ chỉ số, Trend, AI & điều kiện vào lệnh cho mọi cặp...")
-        if self.engine.connected:
-            summary = self.engine.get_account_summary()
-            if summary:
-                algo_tag = "Algo MT5: BẬT ✅" if summary.get("algo_ready", summary.get("trade_expert")) else "Algo MT5: TẮT ⚠️"
-                pnl_sign = "+" if summary["profit"] >= 0 else ""
-                self.lbl_account.setText(
-                    f"TK #{summary['login']} ({summary['server']}) | Balance: ${summary['balance']:,.2f} | "
-                    f"Equity: ${summary['equity']:,.2f} ({pnl_sign}${summary['profit']:,.2f}) | {algo_tag}"
-                )
-            positions = self.engine.manage_open_positions()
-            self.last_open_positions_count = len(positions)
-            self._populate_positions_table(positions)
-            scan_rows = self.engine.scan_and_trade(auto_execute=self.auto_trading_enabled, log_full_report=True)
-        else:
-            scan_rows = scan_live_demo_market(self.config.symbols, self.config, allow_network_fetch=True)
-            lines = ["📋 [BÁO CÁO KIỂM TRA OFFLINE TOÀN DIỆN]:"]
-            for row in scan_rows:
-                top_fail = row["failed_factors"][0] if row.get("failed_factors") else "Đủ chuẩn kỹ thuật"
-                lines.append(
-                    f"   • {row['symbol']} [{row.get('entry_tf', 'M15')}]: {row.get('decision_label', row.get('status'))} | "
-                    f"Trend={row['h1_trend']} | ADX={row['adx']} | RSI={row['rsi']} | "
-                    f"Điểm={row['score']}/100 | Win Dự Kiến={row.get('est_winrate', 50.0):.1f}% | Lý do: {top_fail}"
-                )
-            self.append_log("\n".join(lines))
+        self.on_timer_tick(force_full_report=True, allow_network_fetch=True)
 
-        self.last_scan_rows_cache = scan_rows
-        self._populate_scanner_table(scan_rows)
-        self._render_scan_decision_report(scan_rows)
-        self.update_live_heartbeat_banner()
-
-    def on_timer_tick(self):
-        if not self.user_manually_disconnected and not self.engine.connected:
-            if self.engine.ensure_connected(quiet=True):
-                self._auto_sync_capital_if_needed()
-                det_lbl = self.config.detected_broker_name or "MT5"
-                self.lbl_conn_status.setText(f"🟢 ĐÃ KẾT NỐI: {det_lbl.upper()}")
-                self.lbl_conn_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #4ade80; border: none;")
-                self.btn_connect.setText("🔌 Ngắt Kết Nối")
-                self.auto_trading_enabled = bool(getattr(self.config, "auto_trade_enabled", False))
-                self._sync_auto_trade_button_ui()
-                self._load_config_to_ui()
-                self.tabs.setCurrentIndex(1)
-                self.append_log(f"🔄 Đã tự động kết nối MT5 [{det_lbl}] & khôi phục trạng thái giao dịch thành công!")
-
-        if not self.engine.connected:
-            self._refresh_live_prop_guard_banner(None)
-            rows = scan_live_demo_market(self.config.symbols, self.config)
-            self.last_scan_rows_cache = rows
-            self._populate_scanner_table(rows)
-            self._render_scan_decision_report(rows)
-            self.update_live_heartbeat_banner()
+    def on_timer_tick(self, force_full_report: bool = False, allow_network_fetch: bool = False):
+        if self._live_scan_worker is not None and self._live_scan_worker.isRunning():
+            if force_full_report:
+                self._pending_manual_inspect = True
             return
 
-        now_str = datetime.datetime.now().strftime("%H:%M:%S")
-        summary = self.engine.get_account_summary()
-        if summary is None and not self.user_manually_disconnected:
-            if not self.engine.ensure_connected(quiet=True):
-                self.lbl_conn_status.setText("🟡 ĐANG TỰ KẾT NỐI LẠI MT5...")
-                self.update_live_heartbeat_banner()
-                return
-            summary = self.engine.get_account_summary()
+        # Trên máy yếu: Nếu đang dồn CPU chạy Backtest ở Tab 1 và chưa bật Auto Trade / chưa có lệnh mở,
+        # tạm nhường nhịp quét Radar ngầm để Backtest hoàn thành nhanh nhất và giao diện mượt 100%!
+        if (
+            self._low_spec_mode
+            and not force_full_report
+            and self._bt_worker is not None
+            and self._bt_worker.isRunning()
+            and not self.auto_trading_enabled
+            and self.last_open_positions_count == 0
+        ):
+            return
 
+        self._live_scan_worker = LiveScanWorker(
+            engine=self.engine,
+            config=self.config,
+            symbols_snapshot=list(self.config.symbols),
+            auto_execute=bool(self.auto_trading_enabled),
+            user_manually_disconnected=bool(self.user_manually_disconnected),
+            log_full_report=bool(force_full_report),
+            allow_network_fetch=bool(allow_network_fetch),
+        )
+        self._live_scan_worker.finished_signal.connect(self._on_live_scan_finished)
+        self._live_scan_worker.start()
+
+    def _on_live_scan_finished(self, payload: dict):
+        if not isinstance(payload, dict):
+            return
+
+        log_full = bool(payload.get("log_full_report", False))
+        if payload.get("newly_connected"):
+            self._auto_sync_capital_if_needed()
+            det_lbl = self.config.detected_broker_name or "MT5"
+            self._set_text_if_changed(self.lbl_conn_status, f"🟢 ĐÃ KẾT NỐI: {det_lbl.upper()}")
+            self._set_stylesheet_if_changed(
+                self.lbl_conn_status,
+                "font-size: 13px; font-weight: bold; color: #4ade80; border: none;",
+            )
+            self.btn_connect.setText("🔌 Ngắt Kết Nối")
+            self.auto_trading_enabled = bool(getattr(self.config, "auto_trade_enabled", False))
+            self._sync_auto_trade_button_ui()
+            self._load_config_to_ui()
+            self.scan_timer.start(max(2, int(self.config.scan_interval_sec)) * 1000)
+            self.tabs.setCurrentIndex(1)
+            self.append_log(f"🔄 Đã tự động kết nối MT5 [{det_lbl}] & khôi phục trạng thái giao dịch thành công!")
+
+        if not payload.get("connected"):
+            self._last_summary_cache = None
+            if payload.get("lost_connection"):
+                self._set_text_if_changed(self.lbl_conn_status, "🟡 ĐANG TỰ KẾT NỐI LẠI MT5...")
+                self.update_live_heartbeat_banner()
+            else:
+                self._refresh_live_prop_guard_banner(None)
+                rows = list(payload.get("scan_rows") or [])
+                self.last_scan_rows_cache = rows
+                if log_full and rows:
+                    lines = ["📋 [BÁO CÁO KIỂM TRA OFFLINE TOÀN DIỆN]:"]
+                    for row in rows:
+                        top_fail = row["failed_factors"][0] if row.get("failed_factors") else "Đủ chuẩn kỹ thuật"
+                        lines.append(
+                            f"   • {row['symbol']} [{row.get('entry_tf', 'M15')}]: {row.get('decision_label', row.get('status'))} | "
+                            f"Trend={row['h1_trend']} | ADX={row['adx']} | RSI={row['rsi']} | "
+                            f"Điểm={row['score']}/100 | Win Dự Kiến={row.get('est_winrate', 50.0):.1f}% | Lý do: {top_fail}"
+                        )
+                    self.append_log("\n".join(lines))
+                if self.tabs.currentIndex() == 1 or log_full:
+                    self._tab2_scanner_dirty = False
+                    self._populate_scanner_table(rows)
+                    self._render_scan_decision_report(rows, force_refresh_text=log_full)
+                else:
+                    self._tab2_scanner_dirty = True
+                    self._refresh_live_ai_advisor_banner()
+                self.update_live_heartbeat_banner()
+
+            if self._pending_manual_inspect:
+                self._pending_manual_inspect = False
+                QTimer.singleShot(50, lambda: self.on_timer_tick(force_full_report=True, allow_network_fetch=True))
+            return
+
+        now_str = str(payload.get("now_str") or datetime.datetime.now().strftime("%H:%M:%S"))
+        summary = payload.get("summary")
         if summary:
+            self._last_summary_cache = dict(summary)
             if getattr(self.engine, "account_or_capital_changed_flag", False):
                 self.engine.account_or_capital_changed_flag = False
                 self._load_config_to_ui()
                 if hasattr(self, "_update_strategy_badge"):
                     self._update_strategy_badge()
             det_short = summary.get("detected_broker") or summary["server"]
-            self.lbl_conn_status.setText(f"🟢 {str(det_short).upper()}")
+            self._set_text_if_changed(self.lbl_conn_status, f"🟢 {str(det_short).upper()}")
             algo_tag = "Algo MT5: BẬT ✅" if summary.get("algo_ready", summary.get("trade_expert")) else "Algo MT5: TẮT ⚠️"
             pnl_sign = "+" if summary["profit"] >= 0 else ""
-            self.lbl_account.setText(
+            self._set_text_if_changed(
+                self.lbl_account,
                 f"TK #{summary['login']} ({det_short}) | Balance: ${summary['balance']:,.2f} | "
-                f"Equity: ${summary['equity']:,.2f} ({pnl_sign}${summary['profit']:,.2f}) | {algo_tag}"
+                f"Equity: ${summary['equity']:,.2f} ({pnl_sign}${summary['profit']:,.2f}) | {algo_tag}",
             )
-            self.lbl_live_equity.setText(
+            self._set_text_if_changed(
+                self.lbl_live_equity,
                 f"💰 Balance: ${summary['balance']:,.2f}  |  Equity: ${summary['equity']:,.2f} ({pnl_sign}${summary['profit']:,.2f})  |  "
-                f"Lỗ ngày: {summary['daily_dd_pct']:.2f}% / Phanh {self.config.max_daily_dd_pct:.1f}%  |  Đồng bộ: {now_str}"
+                f"Lỗ ngày: {summary['daily_dd_pct']:.2f}% / Phanh {self.config.max_daily_dd_pct:.1f}%  |  Đồng bộ: {now_str}",
             )
             self._refresh_live_prop_guard_banner(summary)
 
-        positions = self.engine.manage_open_positions()
-        self._last_positions_cache = list(positions or [])
+        positions = list(payload.get("positions") or [])
+        self._last_positions_cache = positions
         self.last_open_positions_count = len(positions)
-        self._populate_positions_table(positions)
 
-        scan_rows = self.engine.scan_and_trade(auto_execute=self.auto_trading_enabled)
+        scan_rows = list(payload.get("scan_rows") or [])
         self.last_scan_rows_cache = scan_rows
-        cyc = int(getattr(self.engine, "scan_cycle_count", 0))
+        cyc = int(payload.get("cycle") or getattr(self.engine, "scan_cycle_count", 0))
         eff_thr = self._get_effective_min_score()
         sens_short = SENSITIVITY_MODES.get(
             getattr(self.config, "sensitivity_mode", "BALANCED_SNIPER"), "⚖️ Cân Bằng"
@@ -3618,9 +3860,23 @@ class MT5AutoTraderWindow(QMainWindow):
         self.scanner_group.setTitle(
             f"📡 RADAR TRỰC TIẾP — Chu kỳ #{cyc} ({now_str}) | {mode_tag} | {sens_short} (≥{eff_thr}đ)"
         )
-        self._populate_scanner_table(scan_rows)
-        self._render_scan_decision_report(scan_rows)
+
+        if self.tabs.currentIndex() == 1 or log_full:
+            self._tab2_positions_dirty = False
+            self._tab2_scanner_dirty = False
+            self._populate_positions_table(positions)
+            self._populate_scanner_table(scan_rows)
+            self._render_scan_decision_report(scan_rows, force_refresh_text=log_full)
+        else:
+            self._tab2_positions_dirty = True
+            self._tab2_scanner_dirty = True
+            self._refresh_live_ai_advisor_banner()
+
         self.update_live_heartbeat_banner()
+
+        if self._pending_manual_inspect:
+            self._pending_manual_inspect = False
+            QTimer.singleShot(50, lambda: self.on_timer_tick(force_full_report=True, allow_network_fetch=True))
 
     def _populate_scanner_table(self, rows):
         v_scroll = self.tbl_scanner.verticalScrollBar().value()
@@ -3846,7 +4102,8 @@ class MT5AutoTraderWindow(QMainWindow):
         if self._ping_worker is not None and self._ping_worker.isRunning():
             return
         self._manual_ping_notify = bool(manual_notify)
-        mt5_sum = self.engine.get_account_summary() if self.engine.connected else None
+        # Dùng bản chụp Summary & Positions đã lưu đệm từ LiveScanWorker để KHÔNG bao giờ chặn luồng UI hoặc tranh chấp IPC MT5!
+        mt5_sum = dict(self._last_summary_cache) if (self.engine.connected and self._last_summary_cache) else None
         pos_list = list(self._last_positions_cache) if self.engine.connected else None
         self._ping_worker = ServerPingWorker(
             auth_mgr=self.auth_manager,
@@ -3907,14 +4164,20 @@ class MT5AutoTraderWindow(QMainWindow):
             if tm is not None and tm.isActive():
                 tm.stop()
         self._pending_bt_request = None
-        if self._bt_worker is not None and self._bt_worker.isRunning():
-            try:
-                self._bt_worker.progress_signal.disconnect()
-                self._bt_worker.finished_signal.disconnect()
-                self._bt_worker.error_signal.disconnect()
-            except Exception:
-                pass
-            if not self._bt_worker.wait(800):
-                self._bt_worker.terminate()
-                self._bt_worker.wait(500)
+        self._pending_manual_inspect = False
+        for w_attr in ("_live_scan_worker", "_bt_worker", "_ping_worker"):
+            wk = getattr(self, w_attr, None)
+            if wk is not None and wk.isRunning():
+                try:
+                    if hasattr(wk, "progress_signal"):
+                        wk.progress_signal.disconnect()
+                    if hasattr(wk, "finished_signal"):
+                        wk.finished_signal.disconnect()
+                    if hasattr(wk, "error_signal"):
+                        wk.error_signal.disconnect()
+                except Exception:
+                    pass
+                if not wk.wait(900):
+                    wk.terminate()
+                    wk.wait(400)
         super().closeEvent(event)

@@ -1,4 +1,5 @@
 import datetime
+import functools
 import json
 import math
 import os
@@ -43,6 +44,7 @@ except ImportError:
 from config import (
     BotConfig,
     HIGH_FREQ_METHODS,
+    MT5_IPC_LOCK,
     PROP_FIRM_PROFILES,
     detect_broker_or_prop_firm,
     infer_prop_package_capital,
@@ -78,6 +80,77 @@ if MT5_AVAILABLE:
         "H1": mt5.TIMEFRAME_H1,
         "H4": mt5.TIMEFRAME_H4,
     }
+
+
+def _mt5_ipc_serialized(fn):
+    """Đồng bộ hóa tuần tự mọi lệnh gọi vào C-Extension MetaTrader5 qua RLock chống xung đột đa luồng."""
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        with MT5_IPC_LOCK:
+            return fn(*args, **kwargs)
+    return _wrapped
+
+
+def _is_mt5_terminal_process_running() -> bool:
+    """Kiểm tra siêu tốc (< 0.15ms qua Kernel Snapshot 64-bit chuẩn argtypes/restype) xem MetaTrader 5 đang mở hay chưa."""
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        fn_snap = k32.CreateToolhelp32Snapshot
+        fn_snap.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        fn_snap.restype = wintypes.HANDLE
+
+        fn_first = k32.Process32FirstW
+        fn_first.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        fn_first.restype = wintypes.BOOL
+
+        fn_next = k32.Process32NextW
+        fn_next.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        fn_next.restype = wintypes.BOOL
+
+        fn_close = k32.CloseHandle
+        fn_close.argtypes = [wintypes.HANDLE]
+        fn_close.restype = wintypes.BOOL
+
+        snap = fn_snap(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return True
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if fn_first(snap, ctypes.byref(pe)):
+                while True:
+                    exe_low = pe.szExeFile.lower()
+                    if exe_low in ("terminal64.exe", "terminal.exe", "metatrader64.exe"):
+                        return True
+                    if not fn_next(snap, ctypes.byref(pe)):
+                        break
+            return False
+        finally:
+            fn_close(snap)
+    except Exception:
+        return True
 
 
 class MT5TradingEngine:
@@ -158,8 +231,9 @@ class MT5TradingEngine:
             except UnicodeEncodeError:
                 print(formatted.encode("ascii", errors="replace").decode("ascii"))
 
+    @_mt5_ipc_serialized
     def ensure_connected(self, quiet: bool = True) -> bool:
-        """Tự động kiểm tra & khôi phục kết nối IPC với MetaTrader 5 (nếu mở tool trước MT5 hoặc máy vừa ngủ dậy)"""
+        """Tự động kiểm tra & khôi phục kết nối IPC với MetaTrader 5 (Siêu nhẹ < 0.15ms khi MT5 chưa mở, không làm đơ máy yếu)"""
         if not MT5_AVAILABLE:
             return False
         if self.connected:
@@ -172,12 +246,18 @@ class MT5TradingEngine:
         if (time.time() - self.last_reconnect_attempt_ts) < 10.0:
             return False
         self.last_reconnect_attempt_ts = time.time()
-        ok, _ = self.connect(silent_fail=quiet)
+        if not _is_mt5_terminal_process_running():
+            return False
+        ok, _ = self.connect(silent_fail=quiet, allow_launch_terminal=False)
         return ok
 
-    def connect(self, silent_fail: bool = False) -> Tuple[bool, str]:
+    @_mt5_ipc_serialized
+    def connect(self, silent_fail: bool = False, allow_launch_terminal: bool = True) -> Tuple[bool, str]:
         if not MT5_AVAILABLE:
             return False, "Chưa cài đặt thư viện MetaTrader5."
+        if not allow_launch_terminal and not _is_mt5_terminal_process_running():
+            self.connected = False
+            return False, "MetaTrader 5 hiện chưa mở trên máy."
 
         def _try_init(extra_kw: dict) -> bool:
             if self.config.mt5_login > 0 and self.config.mt5_password and self.config.mt5_server:
@@ -193,15 +273,15 @@ class MT5TradingEngine:
 
         user_path = (self.config.mt5_Path or self.config.mt5_terminal_path or "").strip()
         ok = False
-        if user_path and os.path.exists(user_path):
+        if allow_launch_terminal and user_path and os.path.exists(user_path):
             ok = _try_init({"path": user_path})
 
         # Ưu tiên kết nối trực tiếp vào bất kỳ phần mềm MT5 nào đang mở sẵn trên màn hình (Quỹ FTMO, The5ers, FundedNext, IC Markets, Exness...)
         if not ok:
             ok = _try_init({})
 
-        # Nếu chưa có MT5 nào mở sẵn, tự động tìm các đường dẫn cài đặt Quỹ / Sàn phổ biến trên Windows
-        if not ok:
+        # Chỉ tự khởi chạy file terminal64.exe từ ổ đĩa khi người dùng chủ động bấm nút [Kết Nối MT5] (allow_launch_terminal=True)
+        if not ok and allow_launch_terminal:
             fallback_paths = [
                 r"C:\Program Files\FTMO MetaTrader 5\terminal64.exe",
                 r"C:\Program Files\Five Percent Online MetaTrader 5\terminal64.exe",
@@ -264,12 +344,14 @@ class MT5TradingEngine:
             return False, "Tài khoản MT5 chưa được phép giao dịch (acc.trade_allowed=False)"
         return True, "BẬT ✅"
 
+    @_mt5_ipc_serialized
     def disconnect(self):
         if MT5_AVAILABLE and self.connected:
             mt5.shutdown()
         self.connected = False
         self.log("🔌 Đã ngắt kết nối MetaTrader 5.")
 
+    @_mt5_ipc_serialized
     def detect_and_apply_mt5_institution(self, acc=None, term=None, force_reapply: bool = False) -> Dict:
         """
         Tự động nhận diện MT5 đang mở thuộc Quỹ Prop Firm nào (FTMO, The5ers, FundedNext, FundingPips, E8, ACG, Maven...)
@@ -537,6 +619,7 @@ class MT5TradingEngine:
             self.prop_consistency_locked_day = None
             self.log(f"📅 Mốc vốn đầu ngày mới (Max Balance/Equity chuẩn Quỹ): {self.day_start_equity:.2f}$")
 
+    @_mt5_ipc_serialized
     def _resolve_symbols(self):
         """Tự động nhận diện hậu tố & tên chuẩn của mọi cặp Forex, Vàng, Chỉ Số (NAS100➔USTECm, US500➔US500m), Dầu, Crypto"""
         self.symbol_map.clear()
@@ -591,6 +674,7 @@ class MT5TradingEngine:
             else:
                 self.log(f"⚠️ Không tìm thấy mã {base_clean} trên máy chủ MT5 này.")
 
+    @_mt5_ipc_serialized
     def get_account_summary(self) -> Optional[Dict]:
         if not self.connected:
             return None
@@ -656,6 +740,7 @@ class MT5TradingEngine:
             "daily_locked": self.daily_locked,
         }
 
+    @_mt5_ipc_serialized
     def fetch_candles(self, broker_symbol: str, tf_str: str, count: int = 250) -> Optional[pd.DataFrame]:
         if not self.connected:
             return None
@@ -938,6 +1023,7 @@ class MT5TradingEngine:
                 return False
         return True
 
+    @_mt5_ipc_serialized
     def execute_signal(self, sig: SignalResult, lot_override: Optional[float] = None) -> bool:
         """
         Gửi lệnh Market Order vào Exness MT5 Real với cơ chế Đảm Bảo Khớp Lệnh 3 Lớp:
@@ -1151,6 +1237,7 @@ class MT5TradingEngine:
         )
         return True
 
+    @_mt5_ipc_serialized
     def send_test_order_mt5(self) -> Tuple[bool, str]:
         """Bắn 1 lệnh Test 0.01 lot CHỈ TRÊN CÁC CẶP TIỀN ĐÃ CẤU HÌNH (không tự ý đánh BTCUSDm nếu không có trong danh mục)"""
         if not self.server_access_approved:
@@ -1427,6 +1514,13 @@ class MT5TradingEngine:
             bdir_v = (df["close"] - df["open"]) / rng_v
             df["bar_mf"] = (0.55 * clv_v + 0.45 * bdir_v) * df["vol_ratio"]
             df["mf_8"] = df["bar_mf"].rolling(8, min_periods=2).mean().fillna(0.0)
+            if len(self._chart_cache_inflight) > 84 and cache_key not in self._chart_cache_inflight:
+                # Dọn các khóa cũ để tránh phình RAM khi treo VPS 24/7
+                cutoff_t = now_t - 90.0
+                for old_k in [k for k, v in self._chart_cache_inflight.items() if (now_t - v[0]) > cutoff_t][:32]:
+                    self._chart_cache_inflight.pop(old_k, None)
+                if len(self._chart_cache_inflight) > 84:
+                    self._chart_cache_inflight.pop(next(iter(self._chart_cache_inflight)), None)
             self._chart_cache_inflight[cache_key] = (now_t, df)
             return df
         except Exception:
@@ -1564,6 +1658,7 @@ class MT5TradingEngine:
         df_h1: Optional[pd.DataFrame],
         df_m15: Optional[pd.DataFrame],
         s30_xray: Dict,
+        lightweight_idle: bool = False,
     ) -> Dict:
         """
         Kiểm tra toàn diện TẤT CẢ CÁC KHUNG NẾN từ Vĩ mô đến Vi mô (H4 ➔ H1 ➔ M30 ➔ M15 ➔ M5 ➔ M1 ➔ S30):
@@ -1572,12 +1667,16 @@ class MT5TradingEngine:
         - Phát hiện Sụp Đổ Dây Chuyền Nến Nhỏ (M5 + M1 + S30 cùng xả ngược ngay trước điểm vào).
         - Thưởng điểm hội tụ cao khi >= 5/7 tầng nến đồng thuận cùng một chiều đẩy giá!
         """
-        df_h4 = self._get_inflight_rates_df(broker_sym, mt5.TIMEFRAME_H4, bars=70, ttl_sec=30.0) if MT5_AVAILABLE else None
-        df_m30 = self._get_inflight_rates_df(broker_sym, mt5.TIMEFRAME_M30, bars=70, ttl_sec=20.0) if MT5_AVAILABLE else None
-        df_m5 = self._get_inflight_rates_df(broker_sym, mt5.TIMEFRAME_M5, bars=80, ttl_sec=8.0) if MT5_AVAILABLE else None
-        df_m1 = self._get_inflight_rates_df(broker_sym, mt5.TIMEFRAME_M1, bars=80, ttl_sec=5.0) if MT5_AVAILABLE else None
+        h4_ttl = 60.0 if lightweight_idle else 30.0
+        m30_ttl = 45.0 if lightweight_idle else 20.0
+        m5_ttl = 24.0 if lightweight_idle else 8.0
+        m1_ttl = 18.0 if lightweight_idle else 5.0
+        df_h4 = self._get_inflight_rates_df(broker_sym, mt5.TIMEFRAME_H4, bars=70, ttl_sec=h4_ttl) if MT5_AVAILABLE else None
+        df_m30 = self._get_inflight_rates_df(broker_sym, mt5.TIMEFRAME_M30, bars=70, ttl_sec=m30_ttl) if MT5_AVAILABLE else None
+        df_m5 = self._get_inflight_rates_df(broker_sym, mt5.TIMEFRAME_M5, bars=80, ttl_sec=m5_ttl) if MT5_AVAILABLE else None
+        df_m1 = self._get_inflight_rates_df(broker_sym, mt5.TIMEFRAME_M1, bars=80, ttl_sec=m1_ttl) if MT5_AVAILABLE else None
         df_h1_eff = df_h1 if (df_h1 is not None and len(df_h1) >= 20) else (
-            self._get_inflight_rates_df(broker_sym, mt5.TIMEFRAME_H1, bars=80, ttl_sec=20.0) if MT5_AVAILABLE else None
+            self._get_inflight_rates_df(broker_sym, mt5.TIMEFRAME_H1, bars=80, ttl_sec=m30_ttl) if MT5_AVAILABLE else None
         )
 
         s_h4 = inspect_single_tf_candle_sign(df_h4, "H4", direction)
@@ -1701,6 +1800,8 @@ class MT5TradingEngine:
 
         if not MT5_AVAILABLE or not self.connected:
             return sig, sym_entry_tf, df_used, sniper_note, fired_from_armed
+        if sig.direction not in ("BUY", "SELL") and canon_sym not in self.armed_sniper_zones:
+            return sig, sym_entry_tf, df_used, sniper_note, False
 
         tk = mt5.symbol_info_tick(broker_sym)
         if not tk:
@@ -3108,6 +3209,7 @@ class MT5TradingEngine:
             "open_age_mins": int(open_age_mins),
         }
 
+    @_mt5_ipc_serialized
     def manage_open_positions(self) -> List[Dict]:
         """
         Quản lý lệnh đang mở theo thời gian thực + Phân tích Chart & Chiến Thuật Liên Tục:
@@ -3474,6 +3576,7 @@ class MT5TradingEngine:
         res = mt5.order_send(request)
         return res is not None and res.retcode == mt5.TRADE_RETCODE_DONE
 
+    @_mt5_ipc_serialized
     def close_all_positions(self, reason: str = "Đóng khẩn cấp"):
         if not self.connected:
             return
@@ -3505,6 +3608,7 @@ class MT5TradingEngine:
             mt5.order_send(req)
         self.log(f"🛑 Đã đóng toàn bộ lệnh đang mở ({reason}).")
 
+    @_mt5_ipc_serialized
     def scan_and_trade(self, auto_execute: bool = False, log_full_report: bool = False) -> List[Dict]:
         """
         Quét tất cả các cặp tiền trong config.symbols, chấm điểm hội tụ, đánh giá xác suất thắng AI,
@@ -3513,8 +3617,8 @@ class MT5TradingEngine:
         if not self.connected:
             return []
 
-        # Tự động nạp lại bộ nhớ AI mới nhất (nếu vừa chạy Backtest ở Tab 1 xong)
-        self.ai_engine.load_memory()
+        # Chỉ đọc lại bộ nhớ AI từ đĩa nếu mtime thực sự thay đổi (< 0.05ms thay vì đọc 3.1MB JSON mỗi 5 giây!)
+        self.ai_engine.reload_if_disk_changed()
         self.scan_cycle_count += 1
         self.last_scan_ts = time.time()
         self.last_sync_time_str = datetime.datetime.now().strftime("%H:%M:%S")
@@ -3691,18 +3795,39 @@ class MT5TradingEngine:
             if canon_sym in self.armed_sniper_zones and sig.direction not in ("BUY", "SELL"):
                 eval_dir_pre = str(self.armed_sniper_zones[canon_sym].get("direction", eval_dir_pre))
 
-            # Chụp X-Quang S30 trước để cung cấp dữ liệu Tick 30 giây cho cả Bộ Bắn Tỉa M1/S30 lẫn Bộ Soi Đa Khung H4->S30
-            closed_bar_ts = float(pd.Timestamp(df_used["time"].iloc[-2]).timestamp())
-            cur_bar_ts = float(pd.Timestamp(df_used["time"].iloc[-1]).timestamp())
-            tk_cur = mt5.symbol_info_tick(broker_sym)
-            end_s30_ts = max(cur_bar_ts + 60.0, float(tk_cur.time) + 5.0) if (tk_cur and tk_cur.time > 0) else (cur_bar_ts + 300.0)
-            s30_xray = self.analyze_s30_fractal_xray(
-                broker_sym=broker_sym,
-                direction=eval_dir_pre,
-                start_srv_ts=closed_bar_ts,
-                end_srv_ts=end_s30_ts,
-                ttl_sec=4.0,
+            # Chỉ tải luồng Tick S30 nặng khi cặp tiền đang có tín hiệu gần ngưỡng / đã kích hoạt / đang gài Sniper / kiểm tra thủ công
+            need_s30_ticks = (
+                sig.direction in ("BUY", "SELL")
+                or (canon_sym in self.armed_sniper_zones)
+                or (max(int(sig.buy_score), int(sig.sell_score)) >= max(58, eff_min_score - 6))
+                or bool(log_full_report)
             )
+            if need_s30_ticks:
+                closed_bar_ts = float(pd.Timestamp(df_used["time"].iloc[-2]).timestamp())
+                cur_bar_ts = float(pd.Timestamp(df_used["time"].iloc[-1]).timestamp())
+                tk_cur = mt5.symbol_info_tick(broker_sym)
+                end_s30_ts = max(cur_bar_ts + 60.0, float(tk_cur.time) + 5.0) if (tk_cur and tk_cur.time > 0) else (cur_bar_ts + 300.0)
+                s30_xray = self.analyze_s30_fractal_xray(
+                    broker_sym=broker_sym,
+                    direction=eval_dir_pre,
+                    start_srv_ts=closed_bar_ts,
+                    end_srv_ts=end_s30_ts,
+                    ttl_sec=6.0,
+                )
+            else:
+                s30_xray = {
+                    "available": False,
+                    "s30_count": 0,
+                    "fav_vol_ratio": 1.0,
+                    "dir_mf_all": 0.0,
+                    "tail6_mf": 0.0,
+                    "fav_bars_tail6": 3,
+                    "max_opp_vol_tail6": 0.0,
+                    "veto": False,
+                    "veto_reason": "",
+                    "score_bonus": 0,
+                    "summary_vn": "Chế độ Tiết Kiệm CPU (Sẽ kích hoạt soi Tick S30 ngay khi điểm hội tụ tiến sát ngưỡng)",
+                }
 
             # Tính trước bối cảnh [ICT-B2] & Bể Thanh Khoản Khung Lớn (H1/M15 DOL) cho cặp hiện tại
             now_eval_ts = time.time()
@@ -3786,6 +3911,7 @@ class MT5TradingEngine:
                 df_h1=df_h1,
                 df_m15=df_entry,
                 s30_xray=s30_xray,
+                lightweight_idle=(not technical_ready and not log_full_report),
             )
             if hasattr(sig, "indicator_snapshot") and isinstance(sig.indicator_snapshot, dict):
                 sig.indicator_snapshot["s30_xray_summary"] = s30_xray.get("summary_vn", "")

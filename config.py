@@ -1,8 +1,12 @@
 import json
 import os
 import sys
+import threading
 from dataclasses import dataclass, field, asdict
 from typing import List, Dict
+
+# Khóa đồng bộ IPC toàn cục bảo vệ ống kết nối C-Extension MetaTrader5 chống xung đột đa luồng (LiveWorker / BacktestWorker / PingWorker)
+MT5_IPC_LOCK = threading.RLock()
 
 APP_BASE_DIR = (
     os.path.dirname(os.path.abspath(sys.executable))

@@ -2,6 +2,7 @@ import datetime
 import json
 import os
 import sys
+import threading
 import time
 import urllib.request
 from typing import Dict, List, Optional, Tuple
@@ -17,6 +18,15 @@ _NEWS_BASE_DIR = (
 )
 CACHE_FILE = os.path.join(_NEWS_BASE_DIR, "news_calendar_cache.json")
 FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+
+_NEWS_MEM_LOCK = threading.Lock()
+_SHARED_NEWS_MEM: Dict[str, object] = {
+    "events": [],
+    "fetched_at": 0.0,
+    "file_mtime_ns": 0,
+    "last_attempt_ts": 0.0,
+    "refreshing": False,
+}
 
 # Các từ khóa bản tin kinh tế cực mạnh có thể làm giật giá 50-300 pips trong vài giây
 CRITICAL_NEWS_KEYWORDS = (
@@ -96,10 +106,39 @@ class NewsAndShockGuard:
         self.last_fetch_ts: float = 0.0
         self._load_cached_or_fetch()
 
+    def _sync_from_shared_mem(self) -> bool:
+        with _NEWS_MEM_LOCK:
+            mem_events = list(_SHARED_NEWS_MEM.get("events") or [])
+            mem_ts = float(_SHARED_NEWS_MEM.get("fetched_at") or 0.0)
+        if mem_events:
+            self.events = mem_events
+            self.last_fetch_ts = mem_ts
+            return True
+        return False
+
     def _load_cached_or_fetch(self):
-        """Đọc cache lịch kinh tế trên máy hoặc tải mới nếu cache đã cũ quá 4 tiếng"""
+        """Đọc cache lịch kinh tế trên RAM / Đĩa (< 0.1ms); nếu cache cũ quá 4 tiếng thì tải ngầm không bao giờ chặn luồng UI!"""
         now_ts = time.time()
+        file_mtime_ns = 0
         if os.path.exists(CACHE_FILE):
+            try:
+                file_mtime_ns = os.stat(CACHE_FILE).st_mtime_ns
+            except OSError:
+                file_mtime_ns = 0
+
+        with _NEWS_MEM_LOCK:
+            mem_mtime = int(_SHARED_NEWS_MEM.get("file_mtime_ns") or 0)
+            mem_events = list(_SHARED_NEWS_MEM.get("events") or [])
+            mem_ts = float(_SHARED_NEWS_MEM.get("fetched_at") or 0.0)
+
+        if mem_events and (file_mtime_ns == 0 or file_mtime_ns == mem_mtime):
+            self.events = mem_events
+            self.last_fetch_ts = mem_ts
+            if (now_ts - mem_ts) >= 4 * 3600:
+                self.refresh_calendar_async()
+            return
+
+        if file_mtime_ns > 0:
             try:
                 with open(CACHE_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -108,18 +147,44 @@ class NewsAndShockGuard:
                 if cached_events:
                     self.events = cached_events
                     self.last_fetch_ts = cached_ts
+                    with _NEWS_MEM_LOCK:
+                        _SHARED_NEWS_MEM["events"] = list(cached_events)
+                        _SHARED_NEWS_MEM["fetched_at"] = cached_ts
+                        _SHARED_NEWS_MEM["file_mtime_ns"] = file_mtime_ns
                 if (now_ts - cached_ts) < 4 * 3600 and cached_events:
                     return
             except Exception:
                 pass
 
-        self.refresh_calendar_online()
+        self.refresh_calendar_async()
 
-    def refresh_calendar_online(self) -> int:
-        """Tải lịch kinh tế trực tuyến từ FairEconomy (ForexFactory Mirror) với timeout ngắn không gây đơ UI"""
+    def refresh_calendar_async(self) -> None:
+        """Làm mới lịch tin tức kinh tế trên luồng Daemon chạy ngầm (0ms nghẽn giao diện / vòng lặp quét nến)"""
         now_ts = time.time()
-        # Không gọi lại liên tục nếu vừa thử trong vòng 15 phút
-        if (now_ts - self.last_fetch_ts) < 900 and self.events:
+        with _NEWS_MEM_LOCK:
+            if bool(_SHARED_NEWS_MEM.get("refreshing")):
+                return
+            last_try = float(_SHARED_NEWS_MEM.get("last_attempt_ts") or 0.0)
+            has_ev = bool(_SHARED_NEWS_MEM.get("events"))
+            if (now_ts - last_try) < (900 if has_ev else 120):
+                return
+            _SHARED_NEWS_MEM["refreshing"] = True
+            _SHARED_NEWS_MEM["last_attempt_ts"] = now_ts
+
+        def _bg_job():
+            try:
+                self.refresh_calendar_online(force=True)
+            finally:
+                with _NEWS_MEM_LOCK:
+                    _SHARED_NEWS_MEM["refreshing"] = False
+
+        threading.Thread(target=_bg_job, name="ApexNewsCalendarSync", daemon=True).start()
+
+    def refresh_calendar_online(self, force: bool = False) -> int:
+        """Tải lịch kinh tế trực tuyến từ FairEconomy (ForexFactory Mirror) với timeout ngắn"""
+        now_ts = time.time()
+        self._sync_from_shared_mem()
+        if not force and (now_ts - self.last_fetch_ts) < 900 and self.events:
             return len(self.events)
 
         self.last_fetch_ts = now_ts
@@ -165,11 +230,18 @@ class NewsAndShockGuard:
 
             if parsed_events:
                 self.events = parsed_events
+                mtime_ns = 0
                 try:
                     with open(CACHE_FILE, "w", encoding="utf-8") as f:
                         json.dump({"fetched_at": now_ts, "events": parsed_events}, f, ensure_ascii=False, indent=2)
+                    mtime_ns = os.stat(CACHE_FILE).st_mtime_ns
                 except Exception:
                     pass
+                with _NEWS_MEM_LOCK:
+                    _SHARED_NEWS_MEM["events"] = list(parsed_events)
+                    _SHARED_NEWS_MEM["fetched_at"] = now_ts
+                    if mtime_ns > 0:
+                        _SHARED_NEWS_MEM["file_mtime_ns"] = mtime_ns
         except Exception:
             pass
 
@@ -186,9 +258,10 @@ class NewsAndShockGuard:
         if now_utc is None:
             now_utc = datetime.datetime.utcnow()
 
-        # Tự động làm mới lịch nếu đã qua 4 tiếng
+        self._sync_from_shared_mem()
+        # Tự động làm mới lịch ở luồng ngầm nếu đã qua 4 tiếng (không bao giờ treo UI!)
         if (time.time() - self.last_fetch_ts) > 4 * 3600:
-            self.refresh_calendar_online()
+            self.refresh_calendar_async()
 
         relevant_ccys = extract_symbol_currencies(symbol)
         upcoming_soon: Optional[Tuple[float, Dict]] = None
@@ -249,6 +322,9 @@ class NewsAndShockGuard:
         """
         if df_entry is None or len(df_entry) < 25:
             return False, ""
+
+        if bar_idx < 0 and len(df_entry) > max(45, abs(bar_idx) + 25):
+            df_entry = df_entry.iloc[bar_idx - 22 :]
 
         idx = len(df_entry) + bar_idx if bar_idx < 0 else bar_idx
         if idx < 16 or idx >= len(df_entry):

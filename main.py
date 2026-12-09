@@ -1,8 +1,22 @@
+import os
+import sys
+
+# Khóa trần đa luồng OpenMP / BLAS / MKL ngay trước khi nạp NumPy, LightGBM, PyTorch:
+# Ngăn chặn hiện tượng spin-wait 100% CPU gây giật lag nghiêm trọng trên máy 1-4 nhân / VPS cấu hình yếu!
+for _thr_env in (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_thr_env, "1")
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+os.environ.setdefault("KMP_BLOCKTIME", "0")
+
 import ctypes
 import datetime
 import faulthandler
-import os
-import sys
 import time
 import traceback
 

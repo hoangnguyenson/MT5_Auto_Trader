@@ -78,10 +78,20 @@ def fetch_real_forex_candles(
         return None
 
 
-from config import STRATEGY_METHODS, HIGH_FREQ_METHODS, get_instrument_spec, normalize_canonical_symbol
+from config import (
+    MT5_IPC_LOCK,
+    STRATEGY_METHODS,
+    HIGH_FREQ_METHODS,
+    get_instrument_spec,
+    normalize_canonical_symbol,
+)
 
 _PREPARED_MEM_CACHE: Dict[str, Dict] = {}
 _SETUPS_MEM_CACHE: Dict[tuple, List[Dict]] = {}
+_RAW_MARKET_MEM_CACHE: Dict[str, object] = {"mtime_ns": 0, "size": 0, "data": None}
+_OFFLINE_RADAR_MEM_CACHE: Dict[str, object] = {"sig": None, "ts": 0.0, "rows": None}
+_OFFLINE_NEWS_GUARD_SINGLETON: Optional[NewsAndShockGuard] = None
+_LAST_PASSIVE_MT5_FAIL_TS: float = 0.0
 _READONLY_AI_CACHE: Dict[str, object] = {"sig": None, "engine": None}
 _CACHE_IO_LOCK = threading.Lock()
 
@@ -118,39 +128,49 @@ def _get_readonly_ai_engine() -> AISelfLearningEngine:
     return eng
 
 
-def _try_fetch_from_mt5(symbol: str) -> Optional[Dict[str, pd.DataFrame]]:
-    """Tải nến đa khung M1, M5, M15 và H1 (~3 năm) trực tiếp từ MT5 (Hỗ trợ mọi Quỹ Prop Firm & Sàn Exness/ECN)"""
+def _try_fetch_from_mt5(symbol: str, allow_launch: bool = False) -> Optional[Dict[str, pd.DataFrame]]:
+    """Tải nến đa khung M1, M5, M15 và H1 (~3 năm) trực tiếp từ MT5 (Đồng bộ hóa qua MT5_IPC_LOCK chống xung đột đa luồng)"""
+    global _LAST_PASSIVE_MT5_FAIL_TS
+    if not allow_launch and (datetime.datetime.now().timestamp() - _LAST_PASSIVE_MT5_FAIL_TS) < 45.0:
+        return None
     try:
         import MetaTrader5 as mt5
-        acc = mt5.account_info()
-        if acc is None:
-            if not mt5.initialize():
-                exness_path = r"C:\Program Files\MetaTrader 5 EXNESS\terminal64.exe"
-                if os.path.exists(exness_path):
-                    mt5.initialize(path=exness_path)
+        with MT5_IPC_LOCK:
             acc = mt5.account_info()
-        if acc is None:
-            return None
+            if acc is None:
+                if not allow_launch:
+                    _LAST_PASSIVE_MT5_FAIL_TS = datetime.datetime.now().timestamp()
+                    return None
+                if not mt5.initialize():
+                    exness_path = r"C:\Program Files\MetaTrader 5 EXNESS\terminal64.exe"
+                    if os.path.exists(exness_path):
+                        mt5.initialize(path=exness_path)
+                acc = mt5.account_info()
+            if acc is None:
+                _LAST_PASSIVE_MT5_FAIL_TS = datetime.datetime.now().timestamp()
+                return None
+            _LAST_PASSIVE_MT5_FAIL_TS = 0.0
 
-        s_clean = normalize_canonical_symbol(symbol)
-        spec = get_instrument_spec(s_clean)
-        candidates = list(spec.get("mt5_aliases", [])) + [f"{s_clean}m", s_clean, f"{s_clean}c", f"{s_clean}.a"]
-        broker_sym = None
-        for cand in candidates:
-            if "_X100" in cand.upper() or "_X10" in cand.upper():
-                continue
-            if mt5.symbol_select(cand, True):
-                info = mt5.symbol_info(cand)
-                if info is not None:
-                    broker_sym = cand
-                    break
-        if not broker_sym:
-            return None
+            s_clean = normalize_canonical_symbol(symbol)
+            spec = get_instrument_spec(s_clean)
+            candidates = list(spec.get("mt5_aliases", [])) + [f"{s_clean}m", s_clean, f"{s_clean}c", f"{s_clean}.a"]
+            broker_sym = None
+            for cand in candidates:
+                if "_X100" in cand.upper() or "_X10" in cand.upper():
+                    continue
+                if mt5.symbol_select(cand, True):
+                    info = mt5.symbol_info(cand)
+                    if info is not None:
+                        broker_sym = cand
+                        break
+            if not broker_sym:
+                return None
 
-        r_m1 = mt5.copy_rates_from_pos(broker_sym, mt5.TIMEFRAME_M1, 0, 95000)
-        r_m5 = mt5.copy_rates_from_pos(broker_sym, mt5.TIMEFRAME_M5, 0, 60000)
-        r_m15 = mt5.copy_rates_from_pos(broker_sym, mt5.TIMEFRAME_M15, 0, 50000)
-        r_h1 = mt5.copy_rates_from_pos(broker_sym, mt5.TIMEFRAME_H1, 0, 62000)
+            r_m1 = mt5.copy_rates_from_pos(broker_sym, mt5.TIMEFRAME_M1, 0, 95000)
+            r_m5 = mt5.copy_rates_from_pos(broker_sym, mt5.TIMEFRAME_M5, 0, 60000)
+            r_m15 = mt5.copy_rates_from_pos(broker_sym, mt5.TIMEFRAME_M15, 0, 50000)
+            r_h1 = mt5.copy_rates_from_pos(broker_sym, mt5.TIMEFRAME_H1, 0, 62000)
+            srv_name = acc.server
         if r_m15 is None or r_h1 is None or len(r_m15) < 250 or len(r_h1) < 220:
             return None
 
@@ -164,7 +184,7 @@ def _try_fetch_from_mt5(symbol: str) -> Optional[Dict[str, pd.DataFrame]]:
             "m15": df_m15[cols].reset_index(drop=True),
             "h1": df_h1[cols].reset_index(drop=True),
             "broker_symbol": broker_sym,
-            "server": acc.server,
+            "server": srv_name,
         }
         if r_m1 is not None and len(r_m1) >= 300:
             df_m1 = pd.DataFrame(r_m1)
@@ -183,15 +203,39 @@ def _try_fetch_from_mt5(symbol: str) -> Optional[Dict[str, pd.DataFrame]]:
 def load_or_fetch_market_data(
     symbols: List[str], force_refresh: bool = False
 ) -> Dict[str, Dict[str, pd.DataFrame]]:
-    global _PREPARED_MEM_CACHE, _SETUPS_MEM_CACHE
+    global _PREPARED_MEM_CACHE, _SETUPS_MEM_CACHE, _RAW_MARKET_MEM_CACHE
     with _CACHE_IO_LOCK:
         cache = {}
-        if not force_refresh and os.path.exists(CACHE_FILE):
+        disk_mtime_ns = 0
+        disk_size = 0
+        if os.path.exists(CACHE_FILE):
             try:
-                with open(CACHE_FILE, "rb") as f:
-                    cache = pickle.load(f)
-            except Exception:
-                cache = {}
+                st = os.stat(CACHE_FILE)
+                disk_mtime_ns = st.st_mtime_ns
+                disk_size = st.st_size
+            except OSError:
+                pass
+
+        if not force_refresh:
+            mem_data = _RAW_MARKET_MEM_CACHE.get("data")
+            if (
+                isinstance(mem_data, dict)
+                and mem_data
+                and (disk_mtime_ns == 0 or (
+                    _RAW_MARKET_MEM_CACHE.get("mtime_ns") == disk_mtime_ns
+                    and _RAW_MARKET_MEM_CACHE.get("size") == disk_size
+                ))
+            ):
+                cache = mem_data
+            elif disk_mtime_ns > 0:
+                try:
+                    with open(CACHE_FILE, "rb") as f:
+                        cache = pickle.load(f)
+                    _RAW_MARKET_MEM_CACHE["mtime_ns"] = disk_mtime_ns
+                    _RAW_MARKET_MEM_CACHE["size"] = disk_size
+                    _RAW_MARKET_MEM_CACHE["data"] = cache
+                except Exception:
+                    cache = {}
 
         meta = cache.get("_meta", {})
         need_mt5_sync = force_refresh or ("MT5" not in str(meta.get("source", "")))
@@ -208,10 +252,10 @@ def load_or_fetch_market_data(
                 or (cache[s].get("h1") is None)
                 or (cache[s].get("m5") is None)
                 or (cache[s].get("m1") is None)
-                or (len(cache[s].get("h1", [])) < 8000)
+                or (len(cache[s].get("h1", [])) < 8000 and "MT5" in str(meta.get("source", "")))
             )
             if need_mt5_sync or missing:
-                mt5_data = _try_fetch_from_mt5(s)
+                mt5_data = _try_fetch_from_mt5(s, allow_launch=bool(force_refresh))
                 if mt5_data is not None:
                     cache[s] = {
                         "m1": mt5_data.get("m1"),
@@ -228,7 +272,7 @@ def load_or_fetch_market_data(
 
         if yahoo_missing:
             def _fetch_sym_pack(sym_code: str):
-                with ThreadPoolExecutor(max_workers=4) as sub_ex:
+                with ThreadPoolExecutor(max_workers=2) as sub_ex:
                     f_m1 = sub_ex.submit(fetch_real_forex_candles, sym_code, "1m", "7d")
                     f_m5 = sub_ex.submit(fetch_real_forex_candles, sym_code, "5m", "60d")
                     f_m15 = sub_ex.submit(fetch_real_forex_candles, sym_code, "15m", "60d")
@@ -239,7 +283,7 @@ def load_or_fetch_market_data(
                     h1 = f_h1.result()
                 return sym_code, m1, m5, m15, h1
 
-            with ThreadPoolExecutor(max_workers=min(4, len(yahoo_missing))) as ex:
+            with ThreadPoolExecutor(max_workers=min(2, len(yahoo_missing))) as ex:
                 for s_code, m1, m5, m15, h1 in ex.map(_fetch_sym_pack, yahoo_missing):
                     if m15 is not None and h1 is not None:
                         eff_m5 = m5 if (m5 is not None and len(m5) >= 220) else m15
@@ -250,6 +294,7 @@ def load_or_fetch_market_data(
         if updated:
             _PREPARED_MEM_CACHE.clear()
             _SETUPS_MEM_CACHE.clear()
+            _OFFLINE_RADAR_MEM_CACHE["rows"] = None
             cache["_meta"] = {
                 "source": active_source,
                 "updated_at": datetime.datetime.now().strftime("%H:%M:%S %d/%m/%Y"),
@@ -259,7 +304,12 @@ def load_or_fetch_market_data(
                 with open(tmp_file, "wb") as f:
                     pickle.dump(cache, f)
                 os.replace(tmp_file, CACHE_FILE)
+                st_new = os.stat(CACHE_FILE)
+                _RAW_MARKET_MEM_CACHE["mtime_ns"] = st_new.st_mtime_ns
+                _RAW_MARKET_MEM_CACHE["size"] = st_new.st_size
+                _RAW_MARKET_MEM_CACHE["data"] = cache
             except Exception:
+                _RAW_MARKET_MEM_CACHE["data"] = cache
                 try:
                     if os.path.exists(tmp_file):
                         os.remove(tmp_file)
@@ -404,8 +454,16 @@ def _get_prepared_market_data(
         df["lo16"] = df["low"].shift(1).rolling(16).min().bfill()
 
         item = {"df": df, "pip": pip, "spread": sp, "tf_mode": eff_tf}
+        # Giới hạn trần RAM Cache (tối đa 10 mã/khung và 2 khung thời gian gần nhất) chống tràn RAM trên máy 2-4GB
+        if len(cache_bucket) >= 12 and s not in cache_bucket:
+            cache_bucket.pop(next(iter(cache_bucket)), None)
         cache_bucket[s] = item
         prepared[s] = item
+    while len(_PREPARED_MEM_CACHE) > 2:
+        for k_tf in list(_PREPARED_MEM_CACHE.keys()):
+            if k_tf != eff_tf:
+                _PREPARED_MEM_CACHE.pop(k_tf, None)
+                break
 
     return prepared, meta, eff_tf
 
@@ -999,10 +1057,14 @@ def _extract_all_historical_setups(
                 }
             )
 
+        if len(_SETUPS_MEM_CACHE) >= 36 and sym_cache_key not in _SETUPS_MEM_CACHE:
+            _SETUPS_MEM_CACHE.pop(next(iter(_SETUPS_MEM_CACHE)), None)
         _SETUPS_MEM_CACHE[sym_cache_key] = sym_setups
         all_setups.extend(sym_setups)
 
     all_setups.sort(key=lambda x: x["open_dt"])
+    if len(_SETUPS_MEM_CACHE) >= 36 and full_cache_key not in _SETUPS_MEM_CACHE:
+        _SETUPS_MEM_CACHE.pop(next(iter(_SETUPS_MEM_CACHE)), None)
     _SETUPS_MEM_CACHE[full_cache_key] = all_setups
     return all_setups
 
@@ -2287,18 +2349,64 @@ def run_multi_horizon_progressive_training(
 
 
 def scan_live_demo_market(symbols: List[str], config, allow_network_fetch: bool = False) -> List[Dict]:
-    """Quét nến thực tế kết hợp chấm điểm AI Pattern, tỉ lệ Win % dự kiến & báo cáo lý do Đạt/Chặn đầy đủ"""
+    """Quét nến thực tế kết hợp chấm điểm AI Pattern, tỉ lệ Win % dự kiến & báo cáo lý do Đạt/Chặn đầy đủ (Tối ưu siêu nhẹ RAM Cache cho máy yếu)"""
+    global _OFFLINE_NEWS_GUARD_SINGLETON
     if not allow_network_fetch and not os.path.exists(CACHE_FILE):
         return []
-    raw_cache = load_or_fetch_market_data(symbols, force_refresh=False)
-    ai_engine = AISelfLearningEngine()
-    news_guard = NewsAndShockGuard(
-        pre_news_minutes=getattr(config, "news_pause_before_mins", 30),
-        post_news_minutes=getattr(config, "news_pause_after_mins", 30),
-    )
+
+    now_ts = datetime.datetime.now().timestamp()
     now_utc = datetime.datetime.utcnow()
     now_utc_hour = now_utc.hour
     wd = now_utc.weekday()  # 5=Sat, 6=Sun
+
+    cache_mt = 0
+    if os.path.exists(CACHE_FILE):
+        try:
+            cache_mt = os.stat(CACHE_FILE).st_mtime_ns
+        except OSError:
+            cache_mt = 0
+    ai_mt = 0
+    if os.path.exists(AI_MEMORY_FILE):
+        try:
+            ai_mt = os.stat(AI_MEMORY_FILE).st_mtime_ns
+        except OSError:
+            ai_mt = 0
+
+    radar_sig = (
+        cache_mt,
+        ai_mt,
+        tuple(str(x).strip().upper() for x in symbols),
+        str(getattr(config, "strategy_method", "AI_SUPER_SYNTHESIS")),
+        str(getattr(config, "backtest_tf_mode", "AUTO")),
+        str(getattr(config, "entry_timeframe", "M15")),
+        str(getattr(config, "sensitivity_mode", "BALANCED_SNIPER")),
+        int(getattr(config, "min_confluence_score", 72)),
+        round(float(getattr(config, "rr_ratio", 2.0)), 2),
+        round(float(getattr(config, "atr_sl_multiplier", 1.5)), 2),
+        round(float(getattr(config, "initial_capital", 100.0)), 1),
+        bool(getattr(config, "use_news_filter", True)),
+        bool(getattr(config, "use_session_filter", True)),
+        now_utc.strftime("%Y-%m-%d-%H-%M"),
+    )
+    if (
+        not allow_network_fetch
+        and _OFFLINE_RADAR_MEM_CACHE.get("sig") == radar_sig
+        and _OFFLINE_RADAR_MEM_CACHE.get("rows") is not None
+        and (now_ts - float(_OFFLINE_RADAR_MEM_CACHE.get("ts") or 0.0)) < 18.0
+    ):
+        return list(_OFFLINE_RADAR_MEM_CACHE["rows"])
+
+    raw_cache = load_or_fetch_market_data(symbols, force_refresh=False)
+    ai_engine = _get_readonly_ai_engine()
+    if _OFFLINE_NEWS_GUARD_SINGLETON is None:
+        _OFFLINE_NEWS_GUARD_SINGLETON = NewsAndShockGuard(
+            pre_news_minutes=getattr(config, "news_pause_before_mins", 30),
+            post_news_minutes=getattr(config, "news_pause_after_mins", 30),
+        )
+    else:
+        _OFFLINE_NEWS_GUARD_SINGLETON.pre_news_minutes = getattr(config, "news_pause_before_mins", 30)
+        _OFFLINE_NEWS_GUARD_SINGLETON.post_news_minutes = getattr(config, "news_pause_after_mins", 30)
+    news_guard = _OFFLINE_NEWS_GUARD_SINGLETON
 
     sens_mode = str(getattr(config, "sensitivity_mode", "BALANCED_SNIPER")).upper()
     cur_method = getattr(config, "strategy_method", "AI_SUPER_SYNTHESIS")
@@ -2457,7 +2565,7 @@ def scan_live_demo_market(symbols: List[str], config, allow_network_fetch: bool 
         )
 
         cal_blocked, cal_msg, _ = news_guard.check_live_calendar_news(s)
-        shock_blocked, shock_msg = news_guard.detect_candle_news_shock(df_m15, symbol=s)
+        shock_blocked, shock_msg = news_guard.detect_candle_news_shock(df_m15.tail(35), symbol=s)
         news_blocked = bool(getattr(config, "use_news_filter", True) and (cal_blocked or shock_blocked))
         news_reason = cal_msg if cal_blocked else shock_msg
 
@@ -2504,10 +2612,12 @@ def scan_live_demo_market(symbols: List[str], config, allow_network_fetch: bool 
 
         dir_display = sig.direction if technical_ready else f"CHƯA ĐẠT (Nghiêng {eval_dir})"
         snap = dict(getattr(sig, "indicator_snapshot", {}) or {})
-        s_h1_off = inspect_single_tf_candle_sign(df_h1, "H1", eval_dir)
-        s_m15_off = inspect_single_tf_candle_sign(df_m15, "M15", eval_dir)
-        s_m5_off = inspect_single_tf_candle_sign(df_pack.get("m5"), "M5", eval_dir)
-        s_m1_off = inspect_single_tf_candle_sign(df_pack.get("m1"), "M1", eval_dir)
+        m5_raw = df_pack.get("m5")
+        m1_raw = df_pack.get("m1")
+        s_h1_off = inspect_single_tf_candle_sign(df_h1.tail(35), "H1", eval_dir)
+        s_m15_off = inspect_single_tf_candle_sign(df_m15.tail(35), "M15", eval_dir)
+        s_m5_off = inspect_single_tf_candle_sign(m5_raw.tail(35) if m5_raw is not None else None, "M5", eval_dir)
+        s_m1_off = inspect_single_tf_candle_sign(m1_raw.tail(35) if m1_raw is not None else None, "M1", eval_dir)
         off_layers = [x for x in [s_h1_off, s_m15_off, s_m5_off, s_m1_off] if x.get("available")]
         off_al = sum(1 for x in off_layers if x["state"] == "ALIGN")
         snap["cascade_summary"] = f"Đồng thuận {off_al}/{max(1, len(off_layers))} khung dữ liệu lịch sử (Kết nối MT5 để mở H4/M30/S30)"
@@ -2575,6 +2685,9 @@ def scan_live_demo_market(symbols: List[str], config, allow_network_fetch: bool 
                 "status": status_txt,
             }
         )
+    _OFFLINE_RADAR_MEM_CACHE["sig"] = radar_sig
+    _OFFLINE_RADAR_MEM_CACHE["ts"] = now_ts
+    _OFFLINE_RADAR_MEM_CACHE["rows"] = list(results)
     return results
 
 

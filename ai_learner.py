@@ -1,5 +1,17 @@
 import os
 import sys
+
+for _thr_env in (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_thr_env, "1")
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+os.environ.setdefault("KMP_BLOCKTIME", "0")
+
 import json
 import math
 import datetime
@@ -16,6 +28,10 @@ except Exception:
 try:
     import torch
     import torch.nn as nn
+    try:
+        torch.set_num_threads(1)
+    except Exception:
+        pass
     HAS_TORCH = True
 except Exception:
     torch = None
@@ -222,8 +238,11 @@ class AISelfLearningEngine:
         if self.torch_net is not None:
             self.torch_net.eval()
         self.ensemble_trained = False
+        self._memory_mtime = 0.0
         self._lgbm_mtime = 0.0
         self._torch_mtime = 0.0
+        self._buffer_loaded = False
+        self._pred18_cache: Dict[bytes, Tuple[float, float, float]] = {}
         self._buffer_X: List[np.ndarray] = []
         self._buffer_r: List[float] = []
         self._buffer_w: List[float] = []
@@ -260,13 +279,32 @@ class AISelfLearningEngine:
             "learned_rules": [],
         }
         self.load_memory()
-        self._load_training_buffer()
+
+    def reload_if_disk_changed(self) -> bool:
+        """Kiểm tra siêu tốc (< 0.05ms) qua mtime, chỉ đọc lại JSON/Model từ đĩa khi file thực sự thay đổi"""
+        reloaded = False
+        if os.path.exists(self.memory_path):
+            try:
+                mt = os.path.getmtime(self.memory_path)
+                if mt > self._memory_mtime:
+                    self.load_memory()
+                    return True
+            except OSError:
+                pass
+        prev_lgb_mt = self._lgbm_mtime
+        prev_pt_mt = self._torch_mtime
+        self._reload_deep_models_if_updated()
+        if self._lgbm_mtime != prev_lgb_mt or self._torch_mtime != prev_pt_mt:
+            reloaded = True
+        return reloaded
 
     def load_memory(self):
         if os.path.exists(self.memory_path):
             try:
+                mt = os.path.getmtime(self.memory_path)
                 with open(self.memory_path, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
+                self._memory_mtime = mt
                 self.state.update(loaded)
                 for dict_key in (
                     "indicator_setup_memory",
@@ -346,6 +384,7 @@ class AISelfLearningEngine:
         """Chỉ nạp lại mô hình LightGBM & PyTorch từ đĩa khi file có cập nhật mới (giữ tốc độ quét < 2ms)"""
         lgb_ok = False
         torch_ok = False
+        changed = False
         if HAS_LIGHTGBM and os.path.exists(AI_LGBM_FILE):
             try:
                 mt = os.path.getmtime(AI_LGBM_FILE)
@@ -354,6 +393,7 @@ class AISelfLearningEngine:
                     if loaded_bst is not None:
                         self.lgb_booster = loaded_bst
                         self._lgbm_mtime = os.path.getmtime(AI_LGBM_FILE)
+                        changed = True
                 lgb_ok = self.lgb_booster is not None
             except Exception:
                 lgb_ok = self.lgb_booster is not None
@@ -368,10 +408,13 @@ class AISelfLearningEngine:
                     self.torch_net.load_state_dict(ckpt)
                     self.torch_net.eval()
                     self._torch_mtime = mt_t
+                    changed = True
                 torch_ok = self._torch_mtime > 0
             except Exception:
                 torch_ok = self._torch_mtime > 0
 
+        if changed:
+            self._pred18_cache.clear()
         self.ensemble_trained = bool(lgb_ok or torch_ok)
         self.state["lgbm_ready"] = bool(lgb_ok)
         self.state["pytorch_ready"] = bool(torch_ok)
@@ -379,18 +422,43 @@ class AISelfLearningEngine:
     def _load_training_buffer(self):
         if os.path.exists(AI_DATASET_FILE):
             try:
-                npz = np.load(AI_DATASET_FILE)
-                X = npz["X"]
-                r = npz["r"]
-                w = npz["w"]
-                if len(X) > 0 and X.shape[1] == 18:
-                    self._buffer_X = [row.astype(np.float32) for row in X[-150000:]]
-                    self._buffer_r = [float(val) for val in r[-150000:]]
-                    self._buffer_w = [float(val) for val in w[-150000:]]
+                with np.load(AI_DATASET_FILE) as npz:
+                    X = npz["X"]
+                    r = npz["r"]
+                    w = npz["w"]
+                    if len(X) > 0 and X.shape[1] == 18:
+                        X_sub = np.asarray(X[-150000:], dtype=np.float32)
+                        r_sub = np.asarray(r[-150000:], dtype=np.float32)
+                        w_sub = np.asarray(w[-150000:], dtype=np.float32)
+                        self._buffer_X = list(X_sub)
+                        self._buffer_r = r_sub.tolist()
+                        self._buffer_w = w_sub.tolist()
             except Exception:
                 pass
+        self._buffer_loaded = True
+
+    def _ensure_training_buffer_loaded(self):
+        """Nạp lười (Lazy Load) bộ đệm huấn luyện 150k mẫu chỉ khi thực sự bước vào pha Train (tiết kiệm ~140ms & ~35MB RAM mỗi phiên quét)"""
+        if self._buffer_loaded:
+            return
+        pending_X = list(self._buffer_X)
+        pending_r = list(self._buffer_r)
+        pending_w = list(self._buffer_w)
+        self._buffer_X = []
+        self._buffer_r = []
+        self._buffer_w = []
+        self._load_training_buffer()
+        if pending_X:
+            self._buffer_X.extend(pending_X)
+            self._buffer_r.extend(pending_r)
+            self._buffer_w.extend(pending_w)
+            if len(self._buffer_X) > 150000:
+                self._buffer_X = self._buffer_X[-150000:]
+                self._buffer_r = self._buffer_r[-150000:]
+                self._buffer_w = self._buffer_w[-150000:]
 
     def save_training_buffer(self):
+        self._ensure_training_buffer_loaded()
         if not self._buffer_X:
             return
         try:
@@ -405,6 +473,8 @@ class AISelfLearningEngine:
         try:
             with open(self.memory_path, "w", encoding="utf-8") as f:
                 json.dump(self.state, f, indent=4, ensure_ascii=False)
+            if os.path.exists(self.memory_path):
+                self._memory_mtime = os.path.getmtime(self.memory_path)
         except Exception:
             pass
 
@@ -429,6 +499,8 @@ class AISelfLearningEngine:
         self._buffer_X = []
         self._buffer_r = []
         self._buffer_w = []
+        self._buffer_loaded = True
+        self._pred18_cache.clear()
         self.lgb_booster = None
         self.torch_net = None
         self.ensemble_trained = False
@@ -668,20 +740,29 @@ class AISelfLearningEngine:
     def _predict_deep_ensemble(self, x18: np.ndarray, fallback_prob: float) -> Tuple[float, float, float]:
         """
         Dự đoán xác suất thắng & kỳ vọng R bằng Siêu Tổ Hợp LightGBM + PyTorch Self-Attention:
-        Trả về (p_lgbm, p_torch, r_torch).
+        Trả về (p_lgbm, p_torch, r_torch). Khóa đơn luồng (num_threads=1) + Bộ đệm lượng tử hóa 18D chống nghẽn CPU yếu.
         """
+        has_lgb = bool(HAS_LIGHTGBM and self.lgb_booster is not None)
+        has_pt = bool(HAS_TORCH and self.torch_net is not None and self.state.get("pytorch_ready", False))
+        cache_key = None
+        if has_lgb and has_pt:
+            cache_key = np.round(x18, 3).tobytes()
+            cached_val = self._pred18_cache.get(cache_key)
+            if cached_val is not None:
+                return cached_val
+
         p_lgbm = fallback_prob
         p_torch = fallback_prob
         r_torch = (fallback_prob - 0.50) * 1.6
 
-        if HAS_LIGHTGBM and self.lgb_booster is not None:
+        if has_lgb:
             try:
-                pred = self.lgb_booster.predict(x18.reshape(1, -1))[0]
+                pred = self.lgb_booster.predict(x18.reshape(1, -1), num_threads=1)[0]
                 p_lgbm = float(np.clip(pred, 0.05, 0.95))
             except Exception:
                 pass
 
-        if HAS_TORCH and self.torch_net is not None and self.state.get("pytorch_ready", False):
+        if has_pt:
             try:
                 self.torch_net.eval()
                 with torch.no_grad():
@@ -691,6 +772,11 @@ class AISelfLearningEngine:
                     r_torch = float(np.clip(r_hat.item(), -1.5, 3.0))
             except Exception:
                 pass
+
+        if cache_key is not None:
+            if len(self._pred18_cache) > 8192:
+                self._pred18_cache.clear()
+            self._pred18_cache[cache_key] = (p_lgbm, p_torch, r_torch)
 
         return p_lgbm, p_torch, r_torch
 
@@ -714,6 +800,7 @@ class AISelfLearningEngine:
                 loss.backward()
                 opt.step()
             self.torch_net.eval()
+            self._pred18_cache.clear()
             torch.save(self.torch_net.state_dict(), AI_TORCH_FILE)
             self._torch_mtime = os.path.getmtime(AI_TORCH_FILE)
         except Exception:
@@ -726,9 +813,11 @@ class AISelfLearningEngine:
         trên tập dữ liệu lịch sử 18 chiều + ưu tiên trọng số cao (3.0x) cho các lệnh thực tế MT5!
         Sử dụng kiểm định Walk-Forward (80% quá khứ train / 20% gần nhất validation chống học vẹt).
         """
+        self._ensure_training_buffer_loaded()
         n_total = len(self._buffer_X)
         if n_total < min_samples:
             return {"trained": False, "samples": n_total, "reason": f"Chưa đủ mẫu ({n_total}/{min_samples})"}
+        train_threads = min(2, max(1, (os.cpu_count() or 2) // 2))
 
         X_all = np.asarray(self._buffer_X, dtype=np.float32)
         r_all = np.asarray(self._buffer_r, dtype=np.float32)
@@ -785,7 +874,7 @@ class AISelfLearningEngine:
                     "lambda_l2": 1.8,
                     "verbose": -1,
                     "seed": 42,
-                    "num_threads": 4,
+                    "num_threads": train_threads,
                 }
                 booster = lgb.train(
                     params,
@@ -809,13 +898,17 @@ class AISelfLearningEngine:
                 )
                 self.state["top_feature_importances"] = {k: v for k, v in imp_pairs[:8]}
                 if len(X_va) > 0:
-                    lgb_probs_va = booster.predict(X_va).astype(np.float32)
+                    lgb_probs_va = booster.predict(X_va, num_threads=train_threads).astype(np.float32)
             except Exception:
                 pass
 
         # 2. Huấn luyện Mạng PyTorch Self-Attention Residual Dual-Head (64 kênh)
         if HAS_TORCH:
             try:
+                try:
+                    torch.set_num_threads(train_threads)
+                except Exception:
+                    pass
                 torch.manual_seed(42)
                 net = QuantSelfAttentionNet(18, 64)
                 net.train()
@@ -858,7 +951,13 @@ class AISelfLearningEngine:
                         torch_probs_va = torch.sigmoid(v_log).numpy().astype(np.float32)
             except Exception:
                 pass
+            finally:
+                try:
+                    torch.set_num_threads(1)
+                except Exception:
+                    pass
 
+        self._pred18_cache.clear()
         self.ensemble_trained = bool(self.state.get("lgbm_ready") or self.state.get("pytorch_ready"))
         self.save_training_buffer()
 
@@ -1085,6 +1184,7 @@ class AISelfLearningEngine:
             self._buffer_w = self._buffer_w[-150000:]
 
         if is_live_mt5:
+            self._ensure_training_buffer_loaded()
             self._online_update_pytorch(x18, float(r_mult), weight=max(2.5, float(weight)))
             if len(self.state.get("live_mt5_experiences", [])) % 4 == 0 and len(self._buffer_X) >= 150:
                 self.fit_deep_ensemble(min_samples=120)

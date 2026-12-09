@@ -80,6 +80,13 @@ namespace ApexSniperLauncher
                 psi.EnvironmentVariables["PYTHONUTF8"] = "1";
                 psi.EnvironmentVariables["PYTHONNOUSERSITE"] = "1";
                 psi.EnvironmentVariables["PYTHONPATH"] = appDir;
+                // Chống nghẽn OpenMP / MKL spinlock gây đơ giật trên máy cấu hình yếu & VPS ít nhân
+                psi.EnvironmentVariables["OMP_NUM_THREADS"] = "1";
+                psi.EnvironmentVariables["MKL_NUM_THREADS"] = "1";
+                psi.EnvironmentVariables["OPENBLAS_NUM_THREADS"] = "1";
+                psi.EnvironmentVariables["NUMEXPR_NUM_THREADS"] = "1";
+                psi.EnvironmentVariables["OMP_WAIT_POLICY"] = "PASSIVE";
+                psi.EnvironmentVariables["KMP_BLOCKTIME"] = "0";
 
                 Process.Start(psi);
                 return 0;
