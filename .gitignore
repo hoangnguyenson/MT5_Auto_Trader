@@ -6,4 +6,18 @@ Output_Installer/
 __pycache__/
 *.pyc
 *.spec
+
+# Per-Machine Runtime State, Credentials & Logs (Auto-generated locally, never push to GitHub)
 auth_session.json
+bot_config.json
+bot_settings.json
+account_hwm_state.json
+live_trading_audit.log
+startup_error.log
+*.log
+
+# Large Online-Fetched Market / Training Caches (Avoids GitHub 100MB limit & merge conflicts)
+market_cache.pkl
+market_cache.pkl.tmp
+news_calendar_cache.json
+ai_training_buffer.npz

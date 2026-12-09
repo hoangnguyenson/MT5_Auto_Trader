@@ -1,5 +1,7 @@
 ai_lgbm_model.txt text eol=lf
 *.py text eol=lf
+*.cs text eol=lf
+*.json text eol=lf
 *.bat text eol=crlf
 *.pt binary
 *.npz binary
