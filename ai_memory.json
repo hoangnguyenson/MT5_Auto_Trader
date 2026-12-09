@@ -1,9 +1,9 @@
 {
     "version": 6,
     "ai_architecture": "Hybrid LightGBM + PyTorch Self-Attention 18D + Empirical Bayes Quant AI",
-    "last_trained": "09/12/2026 09:26:07",
-    "total_samples_learned": 810673,
-    "generation": 259,
+    "last_trained": "09/12/2026 19:42:57",
+    "total_samples_learned": 810678,
+    "generation": 261,
     "lgbm_ready": true,
     "pytorch_ready": true,
     "ensemble_oos_auc": 0.0,
@@ -19,34 +19,34 @@
         "DirRSI_Quality": 7.4
     },
     "neural_weights": [
-        0.34058,
-        -0.0577,
-        -0.12117,
-        -0.02054,
-        -0.03437,
-        -0.0832,
-        -0.05432,
-        -0.09667
+        0.3374,
+        -0.05542,
+        -0.11366,
+        -0.0163,
+        -0.03667,
+        -0.08618,
+        -0.05508,
+        -0.09662
     ],
     "win_centroid": [
         1.0,
-        0.1296,
-        0.2397,
-        0.1777,
-        0.6708,
-        0.2527,
-        0.4117,
-        0.1243
+        0.1407,
+        0.2585,
+        0.1867,
+        0.6732,
+        0.2537,
+        0.4115,
+        0.1206
     ],
     "loss_centroid": [
         1.0,
-        0.1925,
-        0.3443,
-        0.2342,
-        0.6987,
-        0.4124,
-        0.4534,
-        0.1145
+        0.1859,
+        0.3235,
+        0.217,
+        0.7017,
+        0.4153,
+        0.4474,
+        0.1078
     ],
     "indicator_setup_memory": {
         "MICRO_BREAKOUT_8|XAUUSD_BUY|A7|R13|S3|MACD_ACCEL": {
@@ -19516,8 +19516,8 @@
         },
         "EMA_PULLBACK|NAS100_SELL|A5|R9|S0|MACD_ACCEL": {
             "wins": 18.788,
-            "losses": 14.709,
-            "total_r": 5.415
+            "losses": 17.109,
+            "total_r": 2.319
         },
         "EMA_PULLBACK|US500_SELL|A7|R8|S1|MACD_ACCEL": {
             "wins": 8.208,
@@ -78718,6 +78718,26 @@
             "wins": 0.582,
             "losses": 0.0,
             "total_r": 0.454
+        },
+        "SMC_LIQUIDITY_SWEEP|US500_SELL|A4|R7|S2|MACD_ACCEL": {
+            "wins": 1.44,
+            "losses": 0.6,
+            "total_r": 1.056
+        },
+        "DONCHIAN_BREAKOUT_16|NAS100_SELL|A4|R6|S4|MACD_ACCEL": {
+            "wins": 0.0,
+            "losses": 2.4,
+            "total_r": -3.6
+        },
+        "PRICE_ACTION_SNIPER|US500_SELL|A4|R6|S3|MACD_ACCEL": {
+            "wins": 1.44,
+            "losses": 0.6,
+            "total_r": 1.056
+        },
+        "HYBRID_STRUCTURE|GBPUSD_BUY|A6|R10|S1|MACD_ACCEL": {
+            "wins": 2.2,
+            "losses": 0.0,
+            "total_r": 5.28
         }
     },
     "core_setup_memory": {
@@ -78888,8 +78908,8 @@
         },
         "EMA_PULLBACK|ADX_BUILDING_OPT|RSI_MOMENTUM_DRIVE|EMA_VALUE_ZONE|MACD_ACCEL": {
             "wins": 196.077,
-            "losses": 246.441,
-            "total_r": -8.369
+            "losses": 248.841,
+            "total_r": -11.465
         },
         "EMA_PULLBACK|ADX_WEAK_FLAT|RSI_MOMENTUM_DRIVE|EMA_NORMAL_EXT|MACD_ACCEL": {
             "wins": 202.929,
@@ -79232,9 +79252,9 @@
             "total_r": -0.003
         },
         "HYBRID_STRUCTURE|ADX_BUILDING_OPT|RSI_SWEET_PULLBACK|EMA_VALUE_ZONE|MACD_ACCEL": {
-            "wins": 0.003,
+            "wins": 2.203,
             "losses": 0.003,
-            "total_r": -0.003
+            "total_r": 5.277
         },
         "MICRO_BREAKOUT_8|ADX_STRONG_TREND|RSI_MOMENTUM_DRIVE|EMA_OVERSTRETCHED|MACD_ACCEL": {
             "wins": 10.637,
@@ -79322,9 +79342,9 @@
             "total_r": 3.688
         },
         "PRICE_ACTION_SNIPER|ADX_WEAK_FLAT|RSI_EXHAUSTED_TRAP|EMA_OVERSTRETCHED|MACD_ACCEL": {
-            "wins": 0.003,
-            "losses": 0.003,
-            "total_r": -0.003
+            "wins": 1.443,
+            "losses": 0.603,
+            "total_r": 1.053
         },
         "EMA_PULLBACK|ADX_CLIMAX_HOT|RSI_SWEET_PULLBACK|EMA_VALUE_ZONE|MACD_FADE": {
             "wins": 23.539,
@@ -79882,9 +79902,9 @@
             "total_r": -16.73
         },
         "SMC_LIQUIDITY_SWEEP|ADX_WEAK_FLAT|RSI_MOMENTUM_DRIVE|EMA_NORMAL_EXT|MACD_ACCEL": {
-            "wins": 0.003,
-            "losses": 16.768,
-            "total_r": -13.749
+            "wins": 1.443,
+            "losses": 17.368,
+            "total_r": -12.693
         },
         "HYBRID_STRUCTURE|ADX_STRONG_TREND|RSI_DEEP_DISCOUNT|EMA_OVERSTRETCHED|MACD_ACCEL": {
             "wins": 0.003,
@@ -80375,6 +80395,11 @@
             "wins": 0.037,
             "losses": 0.015,
             "total_r": 0.014
+        },
+        "DONCHIAN_BREAKOUT_16|ADX_WEAK_FLAT|RSI_EXHAUSTED_TRAP|EMA_OVERSTRETCHED|MACD_ACCEL": {
+            "wins": 0.0,
+            "losses": 2.4,
+            "total_r": -3.6
         }
     },
     "pair_setup_memory": {
@@ -84315,8 +84340,8 @@
         },
         "NAS100|EMA_PULLBACK|ADX_BUILDING_OPT|RSI_MOMENTUM_DRIVE|EMA_VALUE_ZONE|MACD_ACCEL": {
             "wins": 78.712,
-            "losses": 108.835,
-            "total_r": -15.837
+            "losses": 111.235,
+            "total_r": -18.933
         },
         "NAS100|BB_REJECTION_SNIPER|ADX_STRONG_TREND|RSI_EXHAUSTED_TRAP|EMA_OVERSTRETCHED|MACD_ACCEL": {
             "wins": 0.003,
@@ -88509,9 +88534,9 @@
             "total_r": -0.003
         },
         "US500|SMC_LIQUIDITY_SWEEP|ADX_WEAK_FLAT|RSI_MOMENTUM_DRIVE|EMA_NORMAL_EXT|MACD_ACCEL": {
-            "wins": 0.003,
-            "losses": 0.003,
-            "total_r": 0.003
+            "wins": 1.443,
+            "losses": 0.603,
+            "total_r": 1.059
         },
         "EURUSD|HYBRID_STRUCTURE|ADX_STRONG_TREND|RSI_MOMENTUM_DRIVE|EMA_OVERSTRETCHED|MACD_ACCEL": {
             "wins": 0.003,
@@ -89537,6 +89562,21 @@
             "wins": 0.582,
             "losses": 0.0,
             "total_r": 0.948
+        },
+        "NAS100|DONCHIAN_BREAKOUT_16|ADX_WEAK_FLAT|RSI_EXHAUSTED_TRAP|EMA_OVERSTRETCHED|MACD_ACCEL": {
+            "wins": 0.0,
+            "losses": 2.4,
+            "total_r": -3.6
+        },
+        "US500|PRICE_ACTION_SNIPER|ADX_WEAK_FLAT|RSI_EXHAUSTED_TRAP|EMA_OVERSTRETCHED|MACD_ACCEL": {
+            "wins": 1.44,
+            "losses": 0.6,
+            "total_r": 1.056
+        },
+        "GBPUSD|HYBRID_STRUCTURE|ADX_BUILDING_OPT|RSI_SWEET_PULLBACK|EMA_VALUE_ZONE|MACD_ACCEL": {
+            "wins": 2.2,
+            "losses": 0.0,
+            "total_r": 5.28
         }
     },
     "strategy_pair_memory": {
@@ -90877,8 +90917,8 @@
         },
         "VOLATILITY_BREAKOUT_NAS100": {
             "wins": 33.198,
-            "losses": 27.35,
-            "total_r": 10.351
+            "losses": 29.75,
+            "total_r": 6.751
         },
         "VOLATILITY_BREAKOUT_NAS100_NY_SESSION": {
             "wins": 18.87,
@@ -91001,9 +91041,9 @@
             "total_r": 0.003
         },
         "PRICE_ACTION_SNIPER_US500": {
-            "wins": 0.003,
-            "losses": 33.51,
-            "total_r": -46.591
+            "wins": 1.443,
+            "losses": 34.11,
+            "total_r": -45.535
         },
         "PRICE_ACTION_SNIPER_US500_LDN_NY_OVERLAP": {
             "wins": 0.003,
@@ -91027,8 +91067,8 @@
         },
         "TREND_PULLBACK_EMA_NAS100": {
             "wins": 130.731,
-            "losses": 134.597,
-            "total_r": 26.917
+            "losses": 136.997,
+            "total_r": 23.821
         },
         "TREND_PULLBACK_EMA_NAS100_LDN_NY_OVERLAP": {
             "wins": 88.941,
@@ -91231,9 +91271,9 @@
             "total_r": -0.003
         },
         "SMC_ICT_LIQUIDITY_US500": {
-            "wins": 0.003,
-            "losses": 16.771,
-            "total_r": -26.159
+            "wins": 1.443,
+            "losses": 17.371,
+            "total_r": -25.103
         },
         "SMC_ICT_LIQUIDITY_US500_LDN_NY_OVERLAP": {
             "wins": 0.003,
@@ -91341,9 +91381,9 @@
             "total_r": 0.673
         },
         "PRICE_ACTION_SNIPER_US500_ASIAN_SESSION": {
-            "wins": 0.003,
-            "losses": 0.003,
-            "total_r": -0.003
+            "wins": 1.443,
+            "losses": 0.603,
+            "total_r": 1.053
         },
         "MICRO_BREAKOUT_M1_M5_US500_ASIAN_SESSION": {
             "wins": 5.178,
@@ -91411,9 +91451,9 @@
             "total_r": 0.003
         },
         "SMC_ICT_LIQUIDITY_US500_ASIAN_SESSION": {
-            "wins": 0.003,
-            "losses": 0.003,
-            "total_r": -0.003
+            "wins": 1.443,
+            "losses": 0.603,
+            "total_r": 1.053
         },
         "MACD_RSI_MOMENTUM_US500": {
             "wins": 0.003,
@@ -91482,8 +91522,8 @@
         },
         "VOLATILITY_BREAKOUT_NAS100_ASIAN_SESSION": {
             "wins": 0.777,
-            "losses": 1.028,
-            "total_r": -0.025
+            "losses": 3.428,
+            "total_r": -3.625
         },
         "PRICE_ACTION_SNIPER_US30_ASIAN_SESSION": {
             "wins": 0.003,
@@ -91584,6 +91624,21 @@
             "wins": 0.0,
             "losses": 16.768,
             "total_r": -29.849
+        },
+        "TREND_PULLBACK_EMA_NAS100_LONDON_KILLZONE": {
+            "wins": 0.0,
+            "losses": 2.4,
+            "total_r": -3.096
+        },
+        "AI_SUPER_SYNTHESIS_GBPUSD": {
+            "wins": 2.2,
+            "losses": 0.0,
+            "total_r": 5.28
+        },
+        "AI_SUPER_SYNTHESIS_GBPUSD_LDN_NY_OVERLAP": {
+            "wins": 2.2,
+            "losses": 0.0,
+            "total_r": 5.28
         }
     },
     "synthesized_blueprint": {
@@ -91870,9 +91925,9 @@
             "total_r": -0.003
         },
         "HYBRID_STRUCTURE|GBPUSD_BUY": {
-            "wins": 0.003,
+            "wins": 2.203,
             "losses": 0.003,
-            "total_r": -0.003
+            "total_r": 5.277
         },
         "MICRO_BREAKOUT_8|USDJPY_SELL": {
             "wins": 0.003,
@@ -92026,8 +92081,8 @@
         },
         "DONCHIAN_BREAKOUT_16|NAS100_SELL": {
             "wins": 25.963,
-            "losses": 21.176,
-            "total_r": 6.812
+            "losses": 23.576,
+            "total_r": 3.212
         },
         "MICRO_BREAKOUT_8|US30_SELL": {
             "wins": 123.628,
@@ -92066,8 +92121,8 @@
         },
         "EMA_PULLBACK|NAS100_SELL": {
             "wins": 116.827,
-            "losses": 127.555,
-            "total_r": 3.928
+            "losses": 129.955,
+            "total_r": 0.832
         },
         "MICRO_BREAKOUT_8|US30_BUY": {
             "wins": 119.953,
@@ -92210,9 +92265,9 @@
             "total_r": 1.538
         },
         "PRICE_ACTION_SNIPER|US500_SELL": {
-            "wins": 0.003,
-            "losses": 33.51,
-            "total_r": -46.591
+            "wins": 1.443,
+            "losses": 34.11,
+            "total_r": -45.535
         },
         "PRICE_ACTION_SNIPER|NAS100_BUY": {
             "wins": 0.003,
@@ -92250,9 +92305,9 @@
             "total_r": -5.055
         },
         "SMC_LIQUIDITY_SWEEP|US500_SELL": {
-            "wins": 0.003,
-            "losses": 0.003,
-            "total_r": 0.003
+            "wins": 1.443,
+            "losses": 0.603,
+            "total_r": 1.059
         },
         "MACD_MOMENTUM_SURGE|US500_SELL": {
             "wins": 0.003,
@@ -92313,9 +92368,9 @@
             "total_r": 10.76
         },
         "GBPUSD_LDN_NY_OVERLAP": {
-            "wins": 124.493,
+            "wins": 126.693,
             "losses": 165.259,
-            "total_r": -9.91
+            "total_r": -4.63
         },
         "USDCAD_NY_SESSION": {
             "wins": 0.003,
@@ -92393,9 +92448,9 @@
             "total_r": 4.758
         },
         "US500_ASIAN_SESSION": {
-            "wins": 20.538,
-            "losses": 24.378,
-            "total_r": -6.332
+            "wins": 23.418,
+            "losses": 25.578,
+            "total_r": -4.22
         },
         "US30_ASIAN_SESSION": {
             "wins": 28.064,
@@ -92404,8 +92459,8 @@
         },
         "NAS100_ASIAN_SESSION": {
             "wins": 48.21,
-            "losses": 15.502,
-            "total_r": 43.541
+            "losses": 17.902,
+            "total_r": 39.941
         },
         "US500_LONDON_KILLZONE": {
             "wins": 26.831,
@@ -92414,8 +92469,8 @@
         },
         "NAS100_LONDON_KILLZONE": {
             "wins": 10.06,
-            "losses": 20.96,
-            "total_r": -24.483
+            "losses": 23.36,
+            "total_r": -27.579
         }
     },
     "recent_regime_memory": {
@@ -92550,30 +92605,31 @@
             "last_ts": 1796285038.0
         },
         "NAS100_SELL": {
-            "consec_losses": 1,
-            "ema_r": -0.436,
-            "last_loss_ts": 1796655965.1162071,
-            "last_ts": 1796655965.1162071,
+            "consec_losses": 2,
+            "ema_r": -0.985,
+            "last_loss_ts": 1796805121.0,
+            "last_ts": 1796805121.0,
             "consec_wins": 0
         },
         "NAS100|DONCHIAN_BREAKOUT_16|SELL": {
-            "consec_losses": 0,
-            "ema_r": 0.099,
-            "last_loss_ts": 0.0,
-            "last_ts": 1796371026.0
+            "consec_losses": 1,
+            "ema_r": -0.661,
+            "last_loss_ts": 1796785819.0,
+            "last_ts": 1796785819.0,
+            "consec_wins": 0
         },
         "US500_SELL": {
-            "consec_losses": 1,
-            "ema_r": -0.56,
+            "consec_losses": 0,
+            "ema_r": 0.265,
             "last_loss_ts": 1796656900.3310952,
-            "last_ts": 1796656900.3310952,
+            "last_ts": 1796792722.0,
             "consec_wins": 0
         },
         "US500|PRICE_ACTION_SNIPER|SELL": {
-            "consec_losses": 1,
-            "ema_r": -0.56,
+            "consec_losses": 0,
+            "ema_r": 0.121,
             "last_loss_ts": 1796656900.3310952,
-            "last_ts": 1796656900.3310952,
+            "last_ts": 1796792722.0,
             "consec_wins": 0
         },
         "NAS100|PRICE_ACTION_SNIPER|SELL": {
@@ -92583,16 +92639,35 @@
             "last_ts": 1796655965.1162071
         },
         "GBPUSD_BUY": {
-            "consec_losses": 1,
-            "ema_r": -0.45,
+            "consec_losses": 0,
+            "ema_r": 1.018,
             "last_loss_ts": 1796729762.6727967,
-            "last_ts": 1796729762.6727967
+            "last_ts": 1796820177.333301,
+            "consec_wins": 0
         },
         "GBPUSD|PRICE_ACTION_SNIPER|BUY": {
             "consec_losses": 1,
             "ema_r": -0.45,
             "last_loss_ts": 1796729762.6727967,
             "last_ts": 1796729762.6727967
+        },
+        "US500|SMC_LIQUIDITY_SWEEP|SELL": {
+            "consec_losses": 0,
+            "ema_r": 0.198,
+            "last_loss_ts": 0.0,
+            "last_ts": 1796779261.0
+        },
+        "NAS100|EMA_PULLBACK|SELL": {
+            "consec_losses": 1,
+            "ema_r": -0.581,
+            "last_loss_ts": 1796805121.0,
+            "last_ts": 1796805121.0
+        },
+        "GBPUSD|HYBRID_STRUCTURE|BUY": {
+            "consec_losses": 0,
+            "ema_r": 1.08,
+            "last_loss_ts": 0.0,
+            "last_ts": 1796820177.333301
         }
     },
     "learned_mt5_tickets": [
@@ -92627,7 +92702,12 @@
         998412594,
         998686473,
         998704253,
-        999423849
+        999423849,
+        999944525,
+        1000040356,
+        1000070766,
+        1000316587,
+        1000454495
     ],
     "live_mt5_experiences": [
         {
@@ -93421,6 +93501,121 @@
             "swing_structure": "HH_HL",
             "consensus_count": 2,
             "trade_ts": 1796729762.6727967
+        },
+        {
+            "ticket": 999944525,
+            "symbol": "US500",
+            "direction": "SELL",
+            "hour_utc": 1,
+            "adx_val": 16.5,
+            "rsi_val": 37.7,
+            "r_mult": 0.44,
+            "strategy_method": "AI_SUPER_SYNTHESIS",
+            "sub_method": "SMC_ICT_LIQUIDITY",
+            "ema_stretch_atr": 1.35,
+            "macd_accel": 1,
+            "di_spread": 9.7,
+            "body_ratio": 0.47,
+            "vol_ratio": 1.9,
+            "bar_money_flow": 1.11,
+            "money_flow_8": 0.13,
+            "opp_wick_ratio": 0.16,
+            "pa_pattern": "STANDARD_CANDLE",
+            "swing_structure": "LH_LL",
+            "consensus_count": 1,
+            "trade_ts": 1796779261.0
+        },
+        {
+            "ticket": 1000040356,
+            "symbol": "NAS100",
+            "direction": "SELL",
+            "hour_utc": 3,
+            "adx_val": 18.6,
+            "rsi_val": 30.8,
+            "r_mult": -1.5,
+            "strategy_method": "AI_SUPER_SYNTHESIS",
+            "sub_method": "VOLATILITY_BREAKOUT",
+            "ema_stretch_atr": 2.38,
+            "macd_accel": 1,
+            "di_spread": 16.9,
+            "body_ratio": 0.67,
+            "vol_ratio": 1.17,
+            "bar_money_flow": 0.99,
+            "money_flow_8": 0.41,
+            "opp_wick_ratio": 0.0,
+            "pa_pattern": "BEAR_MARUBOZU",
+            "swing_structure": "LH_LL",
+            "consensus_count": 1,
+            "trade_ts": 1796785819.0
+        },
+        {
+            "ticket": 1000070766,
+            "symbol": "US500",
+            "direction": "SELL",
+            "hour_utc": 3,
+            "adx_val": 17.7,
+            "rsi_val": 34.9,
+            "r_mult": 0.44,
+            "strategy_method": "AI_SUPER_SYNTHESIS",
+            "sub_method": "PRICE_ACTION_SNIPER",
+            "ema_stretch_atr": 1.78,
+            "macd_accel": 1,
+            "di_spread": 8.3,
+            "body_ratio": 0.66,
+            "vol_ratio": 1.04,
+            "bar_money_flow": 0.83,
+            "money_flow_8": 0.19,
+            "opp_wick_ratio": 0.05,
+            "pa_pattern": "BEAR_ENGULFING",
+            "swing_structure": "LH_LL",
+            "consensus_count": 1,
+            "trade_ts": 1796792722.0
+        },
+        {
+            "ticket": 1000316587,
+            "symbol": "NAS100",
+            "direction": "SELL",
+            "hour_utc": 8,
+            "adx_val": 20.9,
+            "rsi_val": 45.0,
+            "r_mult": -1.29,
+            "strategy_method": "AI_SUPER_SYNTHESIS",
+            "sub_method": "TREND_PULLBACK_EMA",
+            "ema_stretch_atr": 0.48,
+            "macd_accel": 1,
+            "di_spread": 4.2,
+            "body_ratio": 0.39,
+            "vol_ratio": 1.24,
+            "bar_money_flow": 0.6,
+            "money_flow_8": 0.06,
+            "opp_wick_ratio": 0.22,
+            "pa_pattern": "STANDARD_CANDLE",
+            "swing_structure": "HH_HL",
+            "consensus_count": 1,
+            "trade_ts": 1796805121.0
+        },
+        {
+            "ticket": 1000454495,
+            "symbol": "GBPUSD",
+            "direction": "BUY",
+            "hour_utc": 12,
+            "adx_val": 25.0,
+            "rsi_val": 50.0,
+            "r_mult": 2.4,
+            "strategy_method": "AI_SUPER_SYNTHESIS",
+            "sub_method": "AI_SUPER_SYNTHESIS",
+            "ema_stretch_atr": 0.8,
+            "macd_accel": 1,
+            "di_spread": 8.0,
+            "body_ratio": 0.55,
+            "vol_ratio": 1.0,
+            "bar_money_flow": 0.0,
+            "money_flow_8": 0.0,
+            "opp_wick_ratio": 0.15,
+            "pa_pattern": "STANDARD_CANDLE",
+            "swing_structure": "MIXED",
+            "consensus_count": 1,
+            "trade_ts": 1796820177.333301
         }
     ],
     "loss_autopsy_journal": [
@@ -93636,6 +93831,54 @@
             "primary_cause_title": "Nhiễu xác suất bình thường",
             "primary_cause_vn": "Setup hợp lệ nhưng thị trường đảo chiều ngắn hạn bất ngờ (nhiễu xác suất bình thường)",
             "next_strategy_vn": "Giữ nguyên kỷ luật hệ thống, cộng nhẹ +2đ chọn lọc trong 2h tới để tránh vào lại vội vàng"
+        },
+        {
+            "ticket": 1000040356,
+            "symbol": "NAS100",
+            "broker_symbol": "USTECm",
+            "direction": "SELL",
+            "pnl": -1.05,
+            "r_mult": -1.5,
+            "mfe_r": 0.11,
+            "mae_r": -1.6,
+            "sl_pips": 22.0,
+            "hold_mins": 3,
+            "close_ts": 1796785819.0,
+            "time_str": "09/12 10:10",
+            "sub_method": "VOLATILITY_BREAKOUT",
+            "entry_summary": "ADX=18.6 | RSI=31 | Giãn EMA=2.38x ATR | DI=+16.9 | Vol=1.17x | BarMF=+0.99 | MF8=+0.41 | Râu cản=0% | H1 vẫn GIẢM",
+            "root_causes": [
+                "Quét thanh khoản / SL sát (Stop-Hunt): Giá chọc râu quét SL (22.0p) và nến sau đã bật lại đúng hướng lệnh gốc",
+                "Vào muộn / Đuổi giá xa EMA21 (giãn 2.38x ATR, RSI thuận chiều=69)",
+                "Thị trường sideway/thiếu lực xu hướng (ADX=18.6, DI=+16.9)"
+            ],
+            "primary_cause_code": "FOMO_OVERSTRETCH",
+            "primary_cause_title": "Đuổi giá xa EMA21 & Hấp thụ Volume",
+            "primary_cause_vn": "Vào muộn khi giá giãn 2.38x ATR, RSI thuận chiều=69 (Vol=1.17x, Dòng tiền nến=+0.99, Râu cản=0%)",
+            "next_strategy_vn": "Khóa cứng đuổi giá (>1.25x ATR), bắt buộc Dòng tiền Volume >= +0.15 cùng chiều & chờ giá hồi sát EMA21"
+        },
+        {
+            "ticket": 1000316587,
+            "symbol": "NAS100",
+            "broker_symbol": "USTECm",
+            "direction": "SELL",
+            "pnl": -0.83,
+            "r_mult": -1.29,
+            "mfe_r": 0.16,
+            "mae_r": -1.51,
+            "sl_pips": 22.0,
+            "hold_mins": 1,
+            "close_ts": 1796805121.0,
+            "time_str": "09/12 15:32",
+            "sub_method": "TREND_PULLBACK_EMA",
+            "entry_summary": "ADX=20.9 | RSI=45 | Giãn EMA=0.48x ATR | DI=+4.2 | Vol=1.24x | BarMF=+0.60 | MF8=+0.06 | Râu cản=22% | H1 vẫn GIẢM",
+            "root_causes": [
+                "Thị trường sideway/thiếu lực xu hướng (ADX=20.9, DI=+4.2)"
+            ],
+            "primary_cause_code": "SIDEWAY_CHOP",
+            "primary_cause_title": "Sideway nhiễu",
+            "primary_cause_vn": "Thị trường đi ngang yếu lực (ADX=20.9, chênh lệch DI=+4.2, Vol=1.24x) dễ dính quét 2 đầu",
+            "next_strategy_vn": "Nâng ngưỡng lọc lực ADX >= 21.5 & DI >= +5.5 kèm Dòng tiền Volume dương trong 4h tới, khóa cứng Breakout giả"
         }
     ],
     "symbol_next_tactics": {
@@ -93689,50 +93932,32 @@
             "summary_vn": "Vào lệnh khi Tick Volume thấp (0.70x TB20), thiếu dòng tiền tổ chức đẩy giá",
             "next_plan_vn": "Bắt buộc Volume >= 1.05x TB20 & Dòng tiền nến >= +0.15 mới duyệt lệnh kế tiếp trong 4h tới"
         },
-        "US500": {
-            "symbol": "US500",
-            "source_ticket": 998704253,
-            "created_ts": 1796656900.3700168,
-            "expires_ts": 1796664100.3700168,
-            "cause_code": "NORMAL_MARKET_NOISE",
-            "cause_title": "Nhiễu xác suất bình thường",
-            "avoid_patterns": [],
-            "prefer_patterns": [],
-            "extra_score_req": 2,
-            "min_adx_override": 0.0,
-            "min_di_spread_override": 0.0,
+        "NAS100": {
+            "symbol": "NAS100",
+            "source_ticket": 1000316587,
+            "created_ts": 1796805121.0,
+            "expires_ts": 1796819521.0,
+            "cause_code": "SIDEWAY_CHOP",
+            "cause_title": "Sideway nhiễu",
+            "avoid_patterns": [
+                "MICRO_BREAKOUT_8",
+                "DONCHIAN_BREAKOUT_16"
+            ],
+            "prefer_patterns": [
+                "BB_REJECTION_SNIPER",
+                "SMC_LIQUIDITY_SWEEP"
+            ],
+            "extra_score_req": 3,
+            "min_adx_override": 21.5,
+            "min_di_spread_override": 5.5,
             "max_ema_stretch_override": 0.0,
             "min_vol_ratio_override": 0.0,
-            "min_bar_mf_override": -9.0,
+            "min_bar_mf_override": 0.1,
             "sl_buffer_mult": 1.0,
             "early_be_r": 0.0,
             "risk_scale": 1.0,
-            "summary_vn": "Setup hợp lệ nhưng thị trường đảo chiều ngắn hạn bất ngờ (nhiễu xác suất bình thường)",
-            "next_plan_vn": "Giữ nguyên kỷ luật hệ thống, cộng nhẹ +2đ chọn lọc trong 2h tới để tránh vào lại vội vàng"
-        },
-        "NAS100": {
-            "symbol": "NAS100",
-            "source_ticket": 998686473,
-            "created_ts": 1796655966.3199713,
-            "expires_ts": 1796670366.3199713,
-            "cause_code": "PROFIT_GIVEBACK",
-            "cause_title": "Đảo chiều hụt TP",
-            "avoid_patterns": [],
-            "prefer_patterns": [
-                "EMA_PULLBACK",
-                "MACD_MOMENTUM_SURGE"
-            ],
-            "extra_score_req": 2,
-            "min_adx_override": 0.0,
-            "min_di_spread_override": 0.0,
-            "max_ema_stretch_override": 0.0,
-            "min_vol_ratio_override": 0.0,
-            "min_bar_mf_override": -9.0,
-            "sl_buffer_mult": 1.0,
-            "early_be_r": 0.68,
-            "risk_scale": 1.0,
-            "summary_vn": "Lệnh từng lãi tới +2.48R nhưng quay ngược chạm SL (1 phút)",
-            "next_plan_vn": "Kéo Hòa Vốn sớm hơn ở +0.68R trên cặp này trong 4h tới, siết Trailing phòng thủ khi M15 hụt lực/dòng tiền rút"
+            "summary_vn": "Thị trường đi ngang yếu lực (ADX=20.9, chênh lệch DI=+4.2, Vol=1.24x) dễ dính quét 2 đầu",
+            "next_plan_vn": "Nâng ngưỡng lọc lực ADX >= 21.5 & DI >= +5.5 kèm Dòng tiền Volume dương trong 4h tới, khóa cứng Breakout giả"
         },
         "USDCAD": {
             "symbol": "USDCAD",
@@ -93760,27 +93985,6 @@
             "risk_scale": 1.0,
             "summary_vn": "Vào lệnh ở cuối sóng khi dòng tiền 8 nến đang rút ra (MF8=-0.09, Vol=0.95x, ADX=19.8, Giãn=0.99x)",
             "next_plan_vn": "Khóa tái nhập cuối sóng: bắt buộc Dòng tiền 8 nến dương, Volume >= 1.05x TB20 & giá hồi sát EMA21 (<1.25x ATR) trong 4h tới"
-        },
-        "GBPUSD": {
-            "symbol": "GBPUSD",
-            "source_ticket": 999423849,
-            "created_ts": 1796729769.8989832,
-            "expires_ts": 1796736969.8989832,
-            "cause_code": "NORMAL_MARKET_NOISE",
-            "cause_title": "Nhiễu xác suất bình thường",
-            "avoid_patterns": [],
-            "prefer_patterns": [],
-            "extra_score_req": 2,
-            "min_adx_override": 0.0,
-            "min_di_spread_override": 0.0,
-            "max_ema_stretch_override": 0.0,
-            "min_vol_ratio_override": 0.0,
-            "min_bar_mf_override": -9.0,
-            "sl_buffer_mult": 1.0,
-            "early_be_r": 0.0,
-            "risk_scale": 1.0,
-            "summary_vn": "Setup hợp lệ nhưng thị trường đảo chiều ngắn hạn bất ngờ (nhiễu xác suất bình thường)",
-            "next_plan_vn": "Giữ nguyên kỷ luật hệ thống, cộng nhẹ +2đ chọn lọc trong 2h tới để tránh vào lại vội vàng"
         }
     },
     "evolution_history": [
@@ -94061,16 +94265,17 @@
         }
     ],
     "learned_rules": [
-        "🧬 [SIÊU TỔ HỢP QUANT AI THẾ HỆ MỚI — LightGBM + PyTorch Attention 18D — Gen#259] Đã huấn luyện 151296 mẫu 18 chiều + 32 lệnh thực chiến MT5 | LightGBM=SẴN SÀNG ✅ | PyTorch Self-Attention=SẴN SÀNG ✅ | Winrate Kiểm Định Ngoài Mẫu (OOS): 52.8%.",
+        "🧬 [SIÊU TỔ HỢP QUANT AI THẾ HỆ MỚI — LightGBM + PyTorch Attention 18D — Gen#261] Đã huấn luyện 5 mẫu 18 chiều + 37 lệnh thực chiến MT5 | LightGBM=SẴN SÀNG ✅ | PyTorch Self-Attention=SẴN SÀNG ✅ | Winrate Kiểm Định Ngoài Mẫu (OOS): 52.8%.",
         "🌲 [TRỌNG SỐ ĐẶC TRƯNG QUAN TRỌNG NHẤT TỪ LIGHTGBM] Pattern_Archetype: 11.0% | VSA_Bar_MoneyFlow: 8.8% | Candle_Body_Ratio: 8.5% | DirRSI_Raw: 8.2% | DI_Spread: 8.0% | VSA_8Bar_MoneyFlow: 7.8%",
-        "⚡ [ĐỒNG BỘ LỊCH SỬ LỆNH MT5 THỰC TẾ] Đã nạp & bảo lưu 32 lệnh MT5 (13 Thắng / 19 Thua, trọng số ưu tiên 2.4x không bị xóa khi Backtest).",
-        "🩺 [PHÂN TÍCH LỆNH THUA GẦN NHẤT]\n   • #999423849 GBPUSD BUY ($-0.52 | Đỉnh lãi MFE +0.00R) ➔ Nguyên nhân: Setup hợp lệ nhưng thị trường đảo chiều ngắn hạn bất ngờ (nhiễu xác suất bình thường) | Lần sau: Giữ nguyên kỷ luật hệ thống, cộng nhẹ +2đ chọn lọc trong 2h tới để tránh vào lại vội vàng\n   • #998704253 US500 SELL ($-0.98 | Đỉnh lãi MFE +0.57R) ➔ Nguyên nhân: Setup hợp lệ nhưng thị trường đảo chiều ngắn hạn bất ngờ (nhiễu xác suất bình thường) | Lần sau: Giữ nguyên kỷ luật hệ thống, cộng nhẹ +2đ chọn lọc trong 2h tới để tránh vào lại vội vàng\n   • #998686473 NAS100 SELL ($-0.85 | Đỉnh lãi MFE +2.48R) ➔ Nguyên nhân: Lệnh từng lãi tới +2.48R nhưng quay ngược chạm SL (1 phút) | Lần sau: Kéo Hòa Vốn sớm hơn ở +0.68R trên cặp này trong 4h tới, siết Trailing phòng thủ khi M15 hụt lực/dòng tiền rút",
-        "📐 [TRỌNG SỐ 8 CHỈ SỐ KỸ THUẬT ĐÃ HỌC] ADX=-0.06 | RSI Thuận Chiều=-0.12 | Độ Gần EMA21=-0.02 | Xung Lực MACD=-0.03 | Độ Mở DI=-0.08 | Thân Nến=-0.05 | Đồng Thuận=-0.10",
+        "⚡ [ĐỒNG BỘ LỊCH SỬ LỆNH MT5 THỰC TẾ] Đã nạp & bảo lưu 37 lệnh MT5 (16 Thắng / 21 Thua, trọng số ưu tiên 2.4x không bị xóa khi Backtest).",
+        "🛡️ [PHẢN XẠ NHANH TRONG NGÀY TỪ MT5] Đang khóa chiều ngược sóng: NAS100 SELL (thua 2 lệnh liên tiếp ➔ khóa còn 109p)",
+        "🩺 [PHÂN TÍCH LỆNH THUA GẦN NHẤT]\n   • #1000316587 NAS100 SELL ($-0.83 | Đỉnh lãi MFE +0.16R) ➔ Nguyên nhân: Thị trường đi ngang yếu lực (ADX=20.9, chênh lệch DI=+4.2, Vol=1.24x) dễ dính quét 2 đầu | Lần sau: Nâng ngưỡng lọc lực ADX >= 21.5 & DI >= +5.5 kèm Dòng tiền Volume dương trong 4h tới, khóa cứng Breakout giả\n   • #1000040356 NAS100 SELL ($-1.05 | Đỉnh lãi MFE +0.11R) ➔ Nguyên nhân: Vào muộn khi giá giãn 2.38x ATR, RSI thuận chiều=69 (Vol=1.17x, Dòng tiền nến=+0.99, Râu cản=0%) | Lần sau: Khóa cứng đuổi giá (>1.25x ATR), bắt buộc Dòng tiền Volume >= +0.15 cùng chiều & chờ giá hồi sát EMA21\n   • #999423849 GBPUSD BUY ($-0.52 | Đỉnh lãi MFE +0.00R) ➔ Nguyên nhân: Setup hợp lệ nhưng thị trường đảo chiều ngắn hạn bất ngờ (nhiễu xác suất bình thường) | Lần sau: Giữ nguyên kỷ luật hệ thống, cộng nhẹ +2đ chọn lọc trong 2h tới để tránh vào lại vội vàng",
+        "📐 [TRỌNG SỐ 8 CHỈ SỐ KỸ THUẬT ĐÃ HỌC] ADX=-0.06 | RSI Thuận Chiều=-0.11 | Độ Gần EMA21=-0.02 | Xung Lực MACD=-0.04 | Độ Mở DI=-0.09 | Thân Nến=-0.06 | Đồng Thuận=-0.10",
         "👑 [PHƯƠNG ÁN TỐI ƯU CHO EURUSD] Ưu tiên mô hình: SCALP_EMA_RIBBON_M5 (WR 47%, +0.05R/lệnh qua 209 mẫu) + VOLATILITY_BREAKOUT (WR 45%, -0.03R/lệnh qua 48 mẫu)",
         "👑 [PHƯƠNG ÁN TỐI ƯU CHO GBPUSD] Ưu tiên mô hình: VOLATILITY_BREAKOUT (WR 46%, +0.02R/lệnh qua 48 mẫu) + BB_RSI_SNIPER_SCALP (WR 45%, -0.04R/lệnh qua 263 mẫu)",
         "👑 [PHƯƠNG ÁN TỐI ƯU CHO USDCAD] Ưu tiên mô hình: PRICE_ACTION_SNIPER (WR 41%, -0.00R/lệnh qua 148 mẫu) + TREND_PULLBACK_EMA (WR 50%, -0.08R/lệnh qua 33 mẫu)",
         "👑 [PHƯƠNG ÁN TỐI ƯU CHO US500] Ưu tiên mô hình: TREND_PULLBACK_EMA (WR 51%, +0.13R/lệnh qua 299 mẫu) + VOLATILITY_BREAKOUT (WR 50%, +0.12R/lệnh qua 48 mẫu)",
-        "👑 [PHƯƠNG ÁN TỐI ƯU CHO NAS100] Ưu tiên mô hình: SMC_ICT_LIQUIDITY (WR 100%, +2.29R/lệnh qua 33 mẫu) + VOLATILITY_BREAKOUT (WR 55%, +0.17R/lệnh qua 60 mẫu)",
+        "👑 [PHƯƠNG ÁN TỐI ƯU CHO NAS100] Ưu tiên mô hình: SMC_ICT_LIQUIDITY (WR 100%, +2.29R/lệnh qua 33 mẫu) + VOLATILITY_BREAKOUT (WR 53%, +0.11R/lệnh qua 62 mẫu)",
         "👑 [PHƯƠNG ÁN TỐI ƯU CHO US30] Ưu tiên mô hình: MICRO_BREAKOUT_M1_M5 (WR 52%, +0.14R/lệnh qua 339 mẫu) + VOLATILITY_BREAKOUT (WR 50%, +0.12R/lệnh qua 49 mẫu)",
         "🔥 [MẪU CHỈ SỐ THẮNG CAO — CỨ GẶP LÀ VÀO] [SMC_LIQUIDITY_SWEEP|NAS100_BUY|A5|R11|S1|MACD_ACCEL]: Winrate 100.0% | Kỳ vọng +3.50R/lệnh (Đã kiểm chứng qua 17 lệnh lịch sử, Tổng +58.7R)",
         "🔥 [MẪU CHỈ SỐ THẮNG CAO — CỨ GẶP LÀ VÀO] [EMA_PULLBACK|US500_BUY|A12|R11|S0|MACD_ACCEL]: Winrate 100.0% | Kỳ vọng +2.49R/lệnh (Đã kiểm chứng qua 17 lệnh lịch sử, Tổng +41.8R)",
