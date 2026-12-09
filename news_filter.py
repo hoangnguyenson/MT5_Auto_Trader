@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import sys
 import time
 import urllib.request
 from typing import Dict, List, Optional, Tuple
@@ -9,7 +10,12 @@ import numpy as np
 import pandas as pd
 
 
-CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "news_calendar_cache.json")
+_NEWS_BASE_DIR = (
+    os.path.dirname(os.path.abspath(sys.executable))
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
+CACHE_FILE = os.path.join(_NEWS_BASE_DIR, "news_calendar_cache.json")
 FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
 # Các từ khóa bản tin kinh tế cực mạnh có thể làm giật giá 50-300 pips trong vài giây

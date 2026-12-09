@@ -1,0 +1,9 @@
+# Build & Installer Artifacts
+build_venv/
+build/
+dist/
+Output_Installer/
+__pycache__/
+*.pyc
+*.spec
+auth_session.json

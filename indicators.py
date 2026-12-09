@@ -949,82 +949,64 @@ def analyze_multi_timeframe(
     sub_method_tag = strategy_method
     consensus_count = 1
 
-    if strategy_method == "AI_SUPER_SYNTHESIS":
+    if strategy_method == "AI_SUPER_SYNTHESIS" or strategy_method not in STRATEGY_METHODS:
         # 👑 Phương Pháp 0 (SIÊU PHƯƠNG PHÁP TỔNG HỢP AI — Đồng bộ Xu Hướng Động Chống Ngược Sóng Trong Ngày):
         buy_subs = []
         sell_subs = []
 
-        if bull_regime and (c_i > o_i or pa_bull_pin):
+        if bull_regime and c_i > o_i:
             if (
                 ema9_i >= ema21_i
                 and (l_i <= ema21_i or l_p <= ema21_p)
                 and c_i > ema9_i
-                and c_i > o_i
                 and plus_di_i > minus_di_i
                 and macd_h_i >= macd_h_p
                 and 40.0 <= rsi_i <= 66.0
             ):
                 buy_subs.append(("SCALP_EMA_RIBBON_M5", "EMA Ribbon 9/21"))
-            if c_i > hi8 and c_p <= hi8 and c_i > o_i and plus_di_i > minus_di_i and macd_h_i > macd_h_p and adx_i >= 18.0:
+            bo_stretch_ok_buy = (abs(c_i - ema21_i) <= max(1e-8, float(c["atr"])) * 1.58) and (rsi_i <= 69.0)
+            if bo_stretch_ok_buy and c_i > hi8 and c_p <= hi8 and plus_di_i > minus_di_i and macd_h_i > macd_h_p and adx_i >= 18.0:
                 buy_subs.append(("MICRO_BREAKOUT_M1_M5", "Breakout 8 Nến"))
-            if c_i > hi16 and c_p <= hi16 and c_i > o_i and adx_i >= 21.0 and plus_di_i > minus_di_i and macd_h_i >= macd_h_p:
+            if bo_stretch_ok_buy and c_i > hi16 and c_p <= hi16 and adx_i >= 21.0 and plus_di_i > minus_di_i and macd_h_i >= macd_h_p:
                 buy_subs.append(("VOLATILITY_BREAKOUT", "Donchian 16"))
             if (
                 ema50_i >= ema200_i
                 and (l_p < bb_l_p or l_i <= bb_l_i)
                 and c_i > bb_l_i
                 and c_i > h_p
-                and c_i > o_i
                 and macd_h_i >= macd_h_p
                 and rsi_i <= 46.0
             ):
                 buy_subs.append(("BB_RSI_SNIPER_SCALP", "BB-RSI Sniper"))
-            if ema21_i > ema50_i and l_i <= ema21_i and c_i > ema21_i and c_i > o_i and plus_di_i > minus_di_i and adx_i >= 20.0:
+            if ema21_i > ema50_i and l_i <= ema21_i and c_i > ema21_i and plus_di_i > minus_di_i and adx_i >= 20.0:
                 buy_subs.append(("TREND_PULLBACK_EMA", "Trend Pullback"))
-            if (
-                (pa_bull_pin or pa_bull_engulf or pa_bull_fakey)
-                and (l_i <= ema21_i * 1.0005 or abs(l_i - ema21_i) <= 0.65 * atr_cur or c_i > hi8)
-                and plus_di_i >= minus_di_i
-                and rsi_i <= 65.5
-            ):
-                pa_lbl = "Pin Bar Tăng" if pa_bull_pin else ("Nhấn Chìm Engulfing" if pa_bull_engulf else "Inside/Fakey Tăng")
-                buy_subs.append(("PRICE_ACTION_SNIPER", f"PA {pa_lbl}"))
 
-        elif bear_regime and (c_i < o_i or pa_bear_pin):
+        elif bear_regime and c_i < o_i:
             if (
                 ema9_i <= ema21_i
                 and (h_i >= ema21_i or h_p >= ema21_p)
                 and c_i < ema9_i
-                and c_i < o_i
                 and minus_di_i > plus_di_i
                 and macd_h_i <= macd_h_p
                 and 34.0 <= rsi_i <= 60.0
             ):
                 sell_subs.append(("SCALP_EMA_RIBBON_M5", "EMA Ribbon 9/21"))
-            if c_i < lo8 and c_p >= lo8 and c_i < o_i and minus_di_i > plus_di_i and macd_h_i < macd_h_p and adx_i >= 18.0:
+            bo_stretch_ok_sell = (abs(c_i - ema21_i) <= max(1e-8, float(c["atr"])) * 1.58) and (rsi_i >= 31.0)
+            if bo_stretch_ok_sell and c_i < lo8 and c_p >= lo8 and minus_di_i > plus_di_i and macd_h_i < macd_h_p and adx_i >= 18.0:
                 sell_subs.append(("MICRO_BREAKOUT_M1_M5", "Breakdown 8 Nến"))
-            if c_i < lo16 and c_p >= lo16 and c_i < o_i and adx_i >= 21.0 and minus_di_i > plus_di_i and macd_h_i <= macd_h_p:
+            if bo_stretch_ok_sell and c_i < lo16 and c_p >= lo16 and adx_i >= 21.0 and minus_di_i > plus_di_i and macd_h_i <= macd_h_p:
                 sell_subs.append(("VOLATILITY_BREAKOUT", "Donchian 16"))
             if (
                 ema50_i <= ema200_i
                 and (h_p > bb_u_p or h_i >= bb_u_i)
                 and c_i < bb_u_i
                 and c_i < l_p
-                and c_i < o_i
                 and macd_h_i <= macd_h_p
                 and rsi_i >= 54.0
             ):
                 sell_subs.append(("BB_RSI_SNIPER_SCALP", "BB-RSI Sniper"))
-            if ema21_i < ema50_i and h_i >= ema21_i and c_i < ema21_i and c_i < o_i and minus_di_i > plus_di_i and adx_i >= 20.0:
+            if ema21_i < ema50_i and h_i >= ema21_i and c_i < ema21_i and minus_di_i > plus_di_i and adx_i >= 20.0:
                 sell_subs.append(("TREND_PULLBACK_EMA", "Trend Pullback"))
-            if (
-                (pa_bear_pin or pa_bear_engulf or pa_bear_fakey)
-                and (h_i >= ema21_i * 0.9995 or abs(h_i - ema21_i) <= 0.65 * atr_cur or c_i < lo8)
-                and minus_di_i >= plus_di_i
-                and rsi_i >= 34.5
-            ):
-                pa_lbl = "Pin Bar Giảm" if pa_bear_pin else ("Nhấn Chìm Engulfing" if pa_bear_engulf else "Inside/Fakey Giảm")
-                sell_subs.append(("PRICE_ACTION_SNIPER", f"PA {pa_lbl}"))
 
         def _sub_fam(code: str) -> str:
             if code in ("SCALP_EMA_RIBBON_M5", "TREND_PULLBACK_EMA"):
@@ -1107,8 +1089,11 @@ def analyze_multi_timeframe(
             reason = f"[EMA Ribbon #{tf_mode}] Hồi chạm dải EMA 9/21 bật giảm (RSI={rsi_i:.0f})"
 
     elif strategy_method == "MICRO_BREAKOUT_M1_M5":
+        bo_ok_b = (abs(c_i - ema21_i) <= max(1e-8, float(c["atr"])) * 1.58) and (rsi_i <= 69.0)
+        bo_ok_s = (abs(c_i - ema21_i) <= max(1e-8, float(c["atr"])) * 1.58) and (rsi_i >= 31.0)
         if (
-            c_i > hi8
+            bo_ok_b
+            and c_i > hi8
             and c_p <= hi8
             and bull_regime
             and plus_di_i > minus_di_i
@@ -1119,7 +1104,8 @@ def analyze_multi_timeframe(
             score = 79 + (adx_bonus // 2) + (2 if h1_50 > h1_200 else 0)
             reason = f"[Micro Breakout #{tf_mode}] Phá đỉnh vi mô 8 nến (ADX={adx_i:.0f})"
         elif (
-            c_i < lo8
+            bo_ok_s
+            and c_i < lo8
             and c_p >= lo8
             and bear_regime
             and minus_di_i > plus_di_i
@@ -1145,30 +1131,6 @@ def analyze_multi_timeframe(
             sig = -1
             score = 79 + (adx_bonus // 2)
             reason = f"[BB Sniper #{tf_mode}] Bắn tỉa Bollinger SELL thuận cấu trúc (RSI={rsi_i:.0f})"
-
-    elif strategy_method == "SMC_ICT_LIQUIDITY":
-        if (
-            bull_regime
-            and (l_p <= liq_lo10 or l_p < bb_l_p)
-            and c_i > o_i
-            and c_i > h_p
-            and macd_h_i > macd_h_p
-            and 36.0 <= rsi_i <= 58.0
-        ):
-            sig = 1
-            score = 79 + int(max(0.0, 52.0 - rsi_i) * 0.5) + (adx_bonus // 2)
-            reason = f"[SMC Sweep #{tf_mode}] Quét thanh khoản đáy 10 nến + Nến Reclaim tăng (RSI={rsi_i:.0f})"
-        elif (
-            bear_regime
-            and (h_p >= liq_hi10 or h_p > bb_u_p)
-            and c_i < o_i
-            and c_i < l_p
-            and macd_h_i < macd_h_p
-            and 42.0 <= rsi_i <= 64.0
-        ):
-            sig = -1
-            score = 79 + int(max(0.0, rsi_i - 48.0) * 0.5) + (adx_bonus // 2)
-            reason = f"[SMC Sweep #{tf_mode}] Quét thanh khoản đỉnh 10 nến + Nến Reclaim giảm (RSI={rsi_i:.0f})"
 
     elif strategy_method == "TREND_PULLBACK_EMA":
         if (
@@ -1215,130 +1177,6 @@ def analyze_multi_timeframe(
             sig = -1
             score = 78 + adx_bonus + (2 if h1_50 < h1_200 else 0)
             reason = f"[Volatility Breakdown #{tf_mode}] Phá đáy kênh 16 nến / BB Lower (ADX={adx_i:.0f})"
-
-    elif strategy_method == "MACD_RSI_MOMENTUM":
-        if (
-            bull_regime
-            and ema21_i >= ema50_i
-            and c_i > hi8
-            and c_p <= hi8
-            and macd_h_i > macd_h_p
-            and 52.0 <= rsi_i <= 70.0
-            and adx_i >= 20.0
-            and plus_di_i > minus_di_i
-        ):
-            sig = 1
-            score = 78 + adx_bonus + (3 if macd_h_i > 0 else 0)
-            reason = f"[Momentum Matrix #{tf_mode}] Phá đỉnh 8 nến + MACD tăng + RSI={rsi_i:.0f}"
-        elif (
-            bear_regime
-            and ema21_i <= ema50_i
-            and c_i < lo8
-            and c_p >= lo8
-            and macd_h_i < macd_h_p
-            and 30.0 <= rsi_i <= 48.0
-            and adx_i >= 20.0
-            and minus_di_i > plus_di_i
-        ):
-            sig = -1
-            score = 78 + adx_bonus + (3 if macd_h_i < 0 else 0)
-            reason = f"[Momentum Matrix #{tf_mode}] Phá đáy 8 nến + MACD giảm + RSI={rsi_i:.0f}"
-
-    elif strategy_method == "MEAN_REVERSION_BB":
-        if (
-            (l_p < bb_l_p or l_i < bb_l_i)
-            and c_i > bb_l_i
-            and c_i > o_i
-            and c_i > h_p
-            and macd_h_i >= macd_h_p
-            and rsi_i < 44.0
-            and (bull_regime or rsi_i < 30.0)
-        ):
-            sig = 1
-            score = 78 + int(max(0.0, 45.0 - rsi_i) * 0.7)
-            reason = f"[Mean Reversion #{tf_mode}] Rút chân tái nhập BB Lower (RSI={rsi_i:.0f})"
-        elif (
-            (h_p > bb_u_p or h_i > bb_u_i)
-            and c_i < bb_u_i
-            and c_i < o_i
-            and c_i < l_p
-            and macd_h_i <= macd_h_p
-            and rsi_i > 56.0
-            and (bear_regime or rsi_i > 70.0)
-        ):
-            sig = -1
-            score = 78 + int(max(0.0, rsi_i - 55.0) * 0.7)
-            reason = f"[Mean Reversion #{tf_mode}] Rút râu tái nhập BB Upper (RSI={rsi_i:.0f})"
-
-    elif strategy_method == "PRICE_ACTION_SNIPER":
-        if bull_regime and (pa_bull_pin or pa_bull_engulf or pa_bull_fakey) and plus_di_i >= minus_di_i and rsi_i <= 65.5:
-            sig = 1
-            pa_lbl = "Pin Bar Rút Chân" if pa_bull_pin else ("Nhấn Chìm Engulfing" if pa_bull_engulf else "Inside Bar / Fakey")
-            score = 81 + (adx_bonus // 2) + (3 if swing_structure == "HH_HL" else 0)
-            reason = f"[🕯️ Price Action #{tf_mode}] {pa_lbl} thuận cấu trúc {swing_structure}"
-        elif bear_regime and (pa_bear_pin or pa_bear_engulf or pa_bear_fakey) and minus_di_i >= plus_di_i and rsi_i >= 34.5:
-            sig = -1
-            pa_lbl = "Shooting Star / Pin Bar" if pa_bear_pin else ("Nhấn Chìm Engulfing" if pa_bear_engulf else "Inside Bar / Fakey")
-            score = 81 + (adx_bonus // 2) + (3 if swing_structure == "LH_LL" else 0)
-            reason = f"[🕯️ Price Action #{tf_mode}] {pa_lbl} thuận cấu trúc {swing_structure}"
-
-    else:
-        # HYBRID_AI_ENSEMBLE (Đồng nhất 100% với backtest_engine.py)
-        if s == "EURUSD":
-            if bull_regime and plus_di_i >= minus_di_i:
-                if c_i > hi16 and c_p <= hi16 and adx_i > 21:
-                    sig = 1
-                    score = 78 + adx_bonus
-                    reason = f"[Hybrid #{tf_mode}] EURUSD Uptrend + Phá vỡ đỉnh 16 nến (ADX={adx_i:.0f})"
-                elif ema21_i > ema50_i and l_i <= ema21_i and c_i > ema21_i and c_i > o_i:
-                    sig = 1
-                    score = 76 + adx_bonus
-                    reason = f"[Hybrid #{tf_mode}] EURUSD Uptrend + Pullback EMA21 rút chân (ADX={adx_i:.0f})"
-            elif bear_regime and minus_di_i >= plus_di_i:
-                if c_i < lo16 and c_p >= lo16 and adx_i > 21:
-                    sig = -1
-                    score = 78 + adx_bonus
-                    reason = f"[Hybrid #{tf_mode}] EURUSD Downtrend + Phá vỡ đáy 16 nến (ADX={adx_i:.0f})"
-                elif ema21_i < ema50_i and h_i >= ema21_i and c_i < ema21_i and c_i < o_i:
-                    sig = -1
-                    score = 76 + adx_bonus
-                    reason = f"[Hybrid #{tf_mode}] EURUSD Downtrend + Pullback EMA21 rút râu (ADX={adx_i:.0f})"
-
-        elif s == "GBPUSD":
-            if c_i > bb_u_i and c_p <= bb_u_p and bull_regime and plus_di_i > minus_di_i and macd_h_i > macd_h_p:
-                sig = 1
-                score = 78 + (adx_bonus // 2) + (3 if h1_50 > h1_200 else 0)
-                reason = f"[Hybrid #{tf_mode}] GBPUSD Volatility Expansion vượt BB Upper"
-            elif c_i < bb_l_i and c_p >= bb_l_p and bear_regime and minus_di_i > plus_di_i and macd_h_i < macd_h_p:
-                sig = -1
-                score = 78 + (adx_bonus // 2) + (3 if h1_50 < h1_200 else 0)
-                reason = f"[Hybrid #{tf_mode}] GBPUSD Volatility Expansion thủng BB Lower"
-
-        elif s == "USDJPY":
-            if c_i > bb_u_i and c_p <= bb_u_p and bull_regime and ema50_i > ema200_i and plus_di_i > minus_di_i:
-                sig = 1
-                score = 79 + (adx_bonus // 2) + (3 if h1_50 > h1_200 else 0)
-                reason = f"[Hybrid #{tf_mode}] USDJPY Killzone Volatility Breakout"
-            elif c_i < bb_l_i and c_p >= bb_l_p and bear_regime and ema50_i < ema200_i and minus_di_i > plus_di_i:
-                sig = -1
-                score = 79 + (adx_bonus // 2) + (3 if h1_50 < h1_200 else 0)
-                reason = f"[Hybrid #{tf_mode}] USDJPY Killzone Volatility Breakdown"
-
-        else:
-            if bull_regime and (
-                (l_p < bb_l_p and c_i > bb_l_i and c_i > h_p and rsi_i < 46)
-                or (c_i > hi16 and c_p <= hi16 and plus_di_i > minus_di_i and adx_i > 22)
-            ):
-                sig = 1
-                score = 79 + int(max(0.0, 48.0 - rsi_i) * 0.5) + (adx_bonus // 2)
-                reason = f"[Hybrid #{tf_mode}] {canon_sym} SMC Sweep / Breakout Thuận Xu Hướng Tăng"
-            elif bear_regime and (
-                (h_p > bb_u_p and c_i < bb_u_i and c_i < l_p and rsi_i > 54)
-                or (c_i < lo16 and c_p >= lo16 and minus_di_i > plus_di_i and adx_i > 22)
-            ):
-                sig = -1
-                score = 79 + int(max(0.0, rsi_i - 52.0) * 0.5) + (adx_bonus // 2)
-                reason = f"[Hybrid #{tf_mode}] {canon_sym} SMC Sweep / Breakdown Thuận Xu Hướng Giảm"
 
     buy_score = 0
     sell_score = 0

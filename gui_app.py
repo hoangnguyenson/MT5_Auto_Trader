@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
+    QGridLayout,
     QLabel,
     QPushButton,
     QTableWidget,
@@ -26,14 +27,23 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QProgressBar,
+    QScrollArea,
+    QSizePolicy,
+    QAbstractItemView,
+    QDialog,
 )
 from PySide6.QtCore import Qt, QTimer, QThread, Signal
 from PySide6.QtGui import QColor, QTextCursor
+
+from auth_license import AuthAndServerSyncManager, PING_INTERVAL_SECONDS
+from login_dialog import LoginGateDialog, AccountLicenseDialog, ServerPingWorker
 
 from config import (
     BotConfig,
     STRATEGY_METHODS,
     SENSITIVITY_MODES,
+    PROP_FIRM_PROFILES,
+    detect_broker_or_prop_firm,
     BACKTEST_HORIZONS,
     BACKTEST_TIMEFRAMES,
     INSTRUMENT_CATALOG,
@@ -185,13 +195,18 @@ QTextEdit {
 
 
 class MT5AutoTraderWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, auth_manager: AuthAndServerSyncManager = None):
         super().__init__()
+        self.auth_manager = auth_manager if auth_manager is not None else AuthAndServerSyncManager()
+        self._ping_worker = None
+        self._manual_ping_notify = False
+        self._auth_lock_dialog_open = False
+        self._last_positions_cache = []
         self.setWindowTitle(
             "👑 APEX SNIPER VIP (Bản Cá Nhân) | Lãi Kép Tự Động Exness Real & Bắn Tỉa Đa Khung"
         )
-        self.resize(1420, 860)
-        self.setStyleSheet(DARK_STYLESHEET)
+        self._compact_screen = self._detect_compact_screen()
+        self.setStyleSheet(self._get_adaptive_stylesheet())
 
         self.config = BotConfig.load()
         if self.config.strategy_method not in STRATEGY_METHODS:
@@ -222,7 +237,10 @@ class MT5AutoTraderWindow(QMainWindow):
         self._bt_debounce_timer.timeout.connect(self._execute_debounced_single_backtest)
 
         self._build_ui()
+        self._stabilize_all_widget_minimum_widths()
+        self._fit_window_to_screen()
         self._load_config_to_ui()
+        self.refresh_ai_brain_ui(reload_from_disk=False)
 
         self.scan_timer = QTimer(self)
         self.scan_timer.timeout.connect(self.on_timer_tick)
@@ -231,20 +249,112 @@ class MT5AutoTraderWindow(QMainWindow):
         self.heartbeat_timer.timeout.connect(self.update_live_heartbeat_banner)
         self.heartbeat_timer.start(1000)
 
+        self.server_ping_timer = QTimer(self)
+        self.server_ping_timer.timeout.connect(self._trigger_server_ping)
+        self.server_ping_timer.start(max(15, int(PING_INTERVAL_SECONDS)) * 1000)
+        self._apply_auth_entitlements_to_engine()
+        self._refresh_account_server_pill()
+
         # Mở mặc định ở Tab 2 (Giao Dịch Thực Tế Exness MT5 Live) nếu đã kết nối MT5, để thấy ngay Radar & Nhịp tim!
         self.tabs.setCurrentIndex(1)
         self._try_auto_connect_on_startup()
+        QTimer.singleShot(1200, self._trigger_server_ping)
+
+    def _detect_compact_screen(self) -> bool:
+        scr = QApplication.primaryScreen()
+        if scr is None:
+            return False
+        av = scr.availableGeometry()
+        return av.width() <= 1560 or av.height() <= 860
+
+    def _get_adaptive_stylesheet(self) -> str:
+        if not getattr(self, "_compact_screen", False):
+            return DARK_STYLESHEET
+        return (
+            DARK_STYLESHEET
+            + "\nQMainWindow, QWidget { font-size: 12px; }"
+            + "\nQTabBar::tab { padding: 6px 14px; }"
+            + "\nQPushButton { padding: 5px 10px; }"
+            + "\nQHeaderView::section { padding: 4px; font-size: 11.5px; }"
+        )
+
+    def _fit_window_to_screen(self):
+        """Tự động căn chỉnh kích thước tối thiểu và khung cửa sổ vừa khít 100% mọi độ phân giải & tỷ lệ DPI."""
+        scr = self.screen() or QApplication.primaryScreen()
+        if scr is None:
+            self.setMinimumSize(960, 600)
+            self.resize(1360, 760)
+            return
+        av = scr.availableGeometry()
+        min_w = min(980, max(780, av.width() - 40))
+        min_h = min(600, max(500, av.height() - 40))
+        self.setMinimumSize(min_w, min_h)
+
+        norm_w = min(av.width(), max(min_w, int(av.width() * 0.96)))
+        norm_h = min(av.height(), max(min_h, int(av.height() * 0.95)))
+        pos_x = av.x() + max(0, (av.width() - norm_w) // 2)
+        pos_y = av.y() + max(0, (av.height() - norm_h) // 2)
+        self.setGeometry(pos_x, pos_y, norm_w, norm_h)
+
+    def _lock_dynamic_label(self, lbl: QLabel, fixed_h: int = 0):
+        """Khóa nhãn động không bao giờ tự phình ngang/dọc làm lệch view khi nội dung số liệu thay đổi."""
+        lbl.setMinimumWidth(0)
+        if fixed_h > 0:
+            lbl.setFixedHeight(fixed_h)
+            lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        else:
+            lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def _configure_flexible_combo(self, cb: QComboBox, min_chars: int = 7, popup_min_w: int = 420):
+        """Cho phép QComboBox co giãn mượt theo màn hình mà menu xổ xuống vẫn hiển thị trọn vẹn chữ dài."""
+        cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        cb.setMinimumContentsLength(min_chars)
+        cb.setMinimumWidth(62)
+        cb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        if cb.view() is not None:
+            cb.view().setMinimumWidth(popup_min_w)
+
+    def _configure_stable_table(self, tbl: QTableWidget, col_widths: dict, stretch_col: int):
+        """Khóa cột bảng ổn định (không dùng ResizeToContents gây nhảy giật cột mỗi khi đổi số liệu/backtest)."""
+        hdr = tbl.horizontalHeader()
+        hdr.setStretchLastSection(False)
+        for c in range(tbl.columnCount()):
+            if c == stretch_col:
+                hdr.setSectionResizeMode(c, QHeaderView.Stretch)
+            else:
+                hdr.setSectionResizeMode(c, QHeaderView.Interactive)
+                if c in col_widths:
+                    tbl.setColumnWidth(c, col_widths[c])
+        tbl.verticalHeader().setVisible(False)
+        tbl.verticalHeader().setDefaultSectionSize(26 if getattr(self, "_compact_screen", False) else 28)
+        tbl.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        tbl.setAutoScroll(False)
+        tbl.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        tbl.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+
+    def _stabilize_all_widget_minimum_widths(self):
+        """Đảm bảo không một QGroupBox, QCheckBox hay QComboBox nào ép cửa sổ phình quá màn hình."""
+        for gb in self.findChildren(QGroupBox):
+            gb.setMinimumWidth(0)
+        for cb in self.findChildren(QComboBox):
+            if cb.sizeAdjustPolicy() != QComboBox.AdjustToMinimumContentsLengthWithIcon:
+                self._configure_flexible_combo(cb, min_chars=8, popup_min_w=380)
 
     def _create_kpi_card(self, title: str, default_val: str, val_color: str = "#4ade80"):
         card = QFrame()
         card.setObjectName("KpiCard")
+        card.setMinimumWidth(0)
+        card.setFixedHeight(50 if getattr(self, "_compact_screen", False) else 56)
+        card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         vbox = QVBoxLayout(card)
-        vbox.setContentsMargins(10, 6, 10, 6)
+        vbox.setContentsMargins(10, 4, 10, 4)
         vbox.setSpacing(2)
         lbl_t = QLabel(title)
         lbl_t.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: bold;")
+        self._lock_dynamic_label(lbl_t)
         lbl_v = QLabel(default_val)
-        lbl_v.setStyleSheet(f"color: {val_color}; font-size: 14px; font-weight: bold;")
+        lbl_v.setStyleSheet(f"color: {val_color}; font-size: 13px; font-weight: bold;")
+        self._lock_dynamic_label(lbl_v)
         vbox.addWidget(lbl_t)
         vbox.addWidget(lbl_v)
         return card, lbl_v
@@ -253,16 +363,18 @@ class MT5AutoTraderWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(10, 8, 10, 8)
-        main_layout.setSpacing(6)
+        main_layout.setContentsMargins(8, 6, 8, 6)
+        main_layout.setSpacing(4 if self._compact_screen else 6)
 
-        # ==================== THANH HEADER TINH GỌN (1 HÀNG DUY NHẤT, KHÔNG TRÙNG LẶP NÚT) ====================
+        # ==================== THANH HEADER TINH GỌN (CỐ ĐỊNH CHIỀU CAO, KHÔNG LỆCH VIEW KHI ĐỔI SỐ DƯ) ====================
         header_frame = QFrame()
+        header_frame.setFixedHeight(38 if self._compact_screen else 42)
         header_frame.setStyleSheet(
-            "background-color: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 4px 10px;"
+            "background-color: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 2px 8px;"
         )
         header_row = QHBoxLayout(header_frame)
-        header_row.setContentsMargins(8, 4, 8, 4)
+        header_row.setContentsMargins(6, 2, 6, 2)
+        header_row.setSpacing(8)
 
         self.lbl_app_brand = QLabel("👑 APEX SNIPER VIP")
         self.lbl_app_brand.setStyleSheet(
@@ -271,60 +383,154 @@ class MT5AutoTraderWindow(QMainWindow):
         )
 
         self.lbl_conn_status = QLabel("🟢 EXNESS MT5 READY")
-        self.lbl_conn_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #4ade80; border: none;")
+        self.lbl_conn_status.setStyleSheet("font-size: 12.5px; font-weight: bold; color: #4ade80; border: none;")
 
         self.lbl_account = QLabel("Đang kiểm tra MT5...")
         self.lbl_account.setStyleSheet("color: #cbd5e1; font-weight: bold; border: none;")
+        self._lock_dynamic_label(self.lbl_account)
 
         self.lbl_strategy_badge = QLabel("")
+        self.lbl_strategy_badge.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.lbl_strategy_badge.setStyleSheet("color: #38bdf8; font-weight: bold; border: none;")
+        self._lock_dynamic_label(self.lbl_strategy_badge)
+
+        self.btn_account_server = QPushButton("👤 Tài Khoản / Server")
+        self.btn_account_server.setFixedWidth(174)
+        self.btn_account_server.setStyleSheet(
+            "background-color: #312e81; color: #fde047; border: 1px solid #818cf8; padding: 4px 8px; font-size: 11.5px;"
+        )
+        self.btn_account_server.clicked.connect(self.open_account_license_dialog)
 
         self.btn_connect = QPushButton("🔌 Kết Nối MT5")
-        self.btn_connect.setStyleSheet("background-color: #0284c7; padding: 6px 12px;")
+        self.btn_connect.setFixedWidth(124)
+        self.btn_connect.setStyleSheet("background-color: #0284c7; padding: 5px 8px;")
         self.btn_connect.clicked.connect(self.toggle_connection)
 
-        self.btn_auto = QPushButton("▶️ BẬT AUTO TRADE (LÃI KÉP)")
-        self.btn_auto.setStyleSheet("background-color: #0d9488; padding: 6px 14px;")
+        self.btn_auto = QPushButton("▶️ BẬT AUTO TRADE")
+        self.btn_auto.setFixedWidth(205)
+        self.btn_auto.setStyleSheet("background-color: #0d9488; padding: 5px 8px;")
         self.btn_auto.clicked.connect(self.toggle_auto_trade)
 
-        self.btn_panic = QPushButton("🛑 Đóng Khẩn Cấp")
-        self.btn_panic.setStyleSheet("background-color: #dc2626; padding: 6px 12px;")
+        self.btn_panic = QPushButton("🛑 Đóng Khẩn")
+        self.btn_panic.setFixedWidth(110)
+        self.btn_panic.setStyleSheet("background-color: #dc2626; padding: 5px 8px;")
         self.btn_panic.clicked.connect(self.panic_close_all)
 
         header_row.addWidget(self.lbl_app_brand)
-        header_row.addSpacing(8)
         header_row.addWidget(self.lbl_conn_status)
-        header_row.addSpacing(10)
-        header_row.addWidget(self.lbl_account)
-        header_row.addStretch()
-        header_row.addWidget(self.lbl_strategy_badge)
-        header_row.addSpacing(12)
+        header_row.addWidget(self.lbl_account, 3)
+        header_row.addWidget(self.lbl_strategy_badge, 3)
+        header_row.addWidget(self.btn_account_server)
         header_row.addWidget(self.btn_connect)
         header_row.addWidget(self.btn_auto)
         header_row.addWidget(self.btn_panic)
 
         main_layout.addWidget(header_frame)
 
-        # ==================== THANH NHỊP TIM TRỰC TUYẾN & TRẠNG THÁI SẴN SÀNG VÀO LỆNH (HIỂN THỊ MỌI TAB) ====================
+        # ==================== THANH NHỊP TIM TRỰC TUYẾN (KHÓA CỐ ĐỊNH KHUNG NHÌN) ====================
         self.heartbeat_frame = QFrame()
+        self.heartbeat_frame.setFixedHeight(28 if self._compact_screen else 31)
         self.heartbeat_frame.setStyleSheet(
-            "background-color: #0b1324; border: 1px solid #f59e0b; border-radius: 6px; padding: 3px 10px;"
+            "background-color: #0b1324; border: 1px solid #f59e0b; border-radius: 6px; padding: 2px 8px;"
         )
         hb_row = QHBoxLayout(self.heartbeat_frame)
-        hb_row.setContentsMargins(6, 2, 6, 2)
+        hb_row.setContentsMargins(6, 1, 6, 1)
 
         self.lbl_heartbeat_status = QLabel("💓 Đang khởi tạo bộ quét tín hiệu trực tuyến...")
         self.lbl_heartbeat_status.setStyleSheet("font-size: 12px; font-weight: bold; color: #fbbf24; border: none;")
+        self._lock_dynamic_label(self.lbl_heartbeat_status)
 
         self.btn_jump_live = QPushButton("📡 Mở Bảng Radar Trực Tiếp")
         self.btn_jump_live.setStyleSheet(
-            "background-color: #1e293b; color: #38bdf8; border: 1px solid #38bdf8; padding: 3px 10px; font-size: 11px;"
+            "background-color: #1e293b; color: #38bdf8; border: 1px solid #38bdf8; padding: 2px 10px; font-size: 11px;"
         )
         self.btn_jump_live.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
 
         hb_row.addWidget(self.lbl_heartbeat_status, 1)
         hb_row.addWidget(self.btn_jump_live)
         main_layout.addWidget(self.heartbeat_frame)
+
+        # ==================== DẢI TÍNH NĂNG AI & GỢI Ý AI NỔI BẬT (CỐ ĐỊNH VỊ TRÍ NÚT — KHÔNG GIẬT KHI CÓ GỢI Ý) ====================
+        self.ai_global_strip = QFrame()
+        self.ai_global_strip.setFixedHeight(34 if self._compact_screen else 38)
+        self.ai_global_strip.setStyleSheet(
+            "QFrame { background-color: #171130; border: 2px solid #8b5cf6; border-radius: 7px; padding: 1px 6px; }"
+        )
+        ai_strip_row = QHBoxLayout(self.ai_global_strip)
+        ai_strip_row.setContentsMargins(6, 2, 6, 2)
+        ai_strip_row.setSpacing(6)
+
+        self.lbl_ai_core_pill = QLabel("🧠 AI QUANT 18D")
+        self.lbl_ai_core_pill.setStyleSheet(
+            "background-color: #6d28d9; color: #fde047; border: 1px solid #c084fc; "
+            "border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: bold;"
+        )
+
+        self.lbl_ai_core_badges = QLabel(
+            "🌲 <b>LightGBM</b> • 🧬 <b>PyTorch 18D</b>"
+        )
+        self.lbl_ai_core_badges.setStyleSheet("color: #e9d5ff; font-size: 11.5px; border: none;")
+        self._lock_dynamic_label(self.lbl_ai_core_badges)
+        self.lbl_ai_core_badges.setMaximumWidth(330)
+
+        self.lbl_global_ai_hint = QLabel("💡 <b>GỢI Ý AI:</b> Đang tổng hợp dữ liệu thị trường & cấu hình tối ưu...")
+        self.lbl_global_ai_hint.setStyleSheet(
+            "background-color: #261c4a; color: #fde047; border: 1px solid #a855f7; "
+            "border-radius: 5px; padding: 2px 8px; font-size: 11.5px;"
+        )
+        self._lock_dynamic_label(self.lbl_global_ai_hint)
+
+        self.btn_global_ai_apply = QPushButton("✅ Cấu Hình Chuẩn")
+        self.btn_global_ai_apply.setFixedWidth(148)
+        self.btn_global_ai_apply.setStyleSheet(
+            "background-color: #1e293b; color: #86efac; border: 1px solid #16a34a; "
+            "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
+        )
+        self.btn_global_ai_apply.clicked.connect(self.on_apply_recommendation_clicked)
+        self.btn_global_ai_apply.setEnabled(False)
+
+        self.btn_global_ai_autofind = QPushButton("🤖 AI Tự Chọn Khung & PP")
+        self.btn_global_ai_autofind.setToolTip(
+            "Chưa biết nên dùng Khung Nến hay Phương Pháp nào?\n"
+            "Bấm 1 chạm để AI tự quét chéo 7 Phương Pháp × Đa Khung Nến (M5/M15/H1) và tự chọn cấu hình tối ưu nhất!"
+        )
+        self.btn_global_ai_autofind.setStyleSheet(
+            "background-color: #059669; color: #ffffff; border: 1px solid #fde047; "
+            "border-radius: 5px; padding: 3px 9px; font-size: 11px; font-weight: bold;"
+        )
+        self.btn_global_ai_autofind.clicked.connect(
+            lambda: (
+                self.tabs.setCurrentIndex(0),
+                self.run_strategy_tournament_view(days=self.current_backtest_days, auto_apply_best=True),
+            )
+        )
+
+        self.btn_jump_prop_cfg = QPushButton("🏛️ Trade Quỹ / Luật Sàn")
+        self.btn_jump_prop_cfg.setToolTip(
+            "Mở bảng Tự Động Nhận Diện Quỹ Prop Firm (FTMO, The5ers, FundedNext, FundingPips...) / Sàn MT5\n"
+            "& Tự cấu hình Luật Bảo Vệ Quỹ (Daily DD, Max DD, Target Pass, Tin Đỏ, BE/Trailing)!"
+        )
+        self.btn_jump_prop_cfg.setStyleSheet(
+            "background-color: #0c4a6e; color: #7dd3fc; border: 1px solid #38bdf8; "
+            "border-radius: 5px; padding: 3px 9px; font-size: 11px; font-weight: bold;"
+        )
+        self.btn_jump_prop_cfg.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
+
+        self.btn_jump_ai_tab = QPushButton("🧠 Trung Tâm AI")
+        self.btn_jump_ai_tab.setStyleSheet(
+            "background-color: #3b0764; color: #f0abfc; border: 1px solid #c084fc; "
+            "border-radius: 5px; padding: 3px 9px; font-size: 11px; font-weight: bold;"
+        )
+        self.btn_jump_ai_tab.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
+
+        ai_strip_row.addWidget(self.lbl_ai_core_pill)
+        ai_strip_row.addWidget(self.lbl_ai_core_badges, 1)
+        ai_strip_row.addWidget(self.lbl_global_ai_hint, 2)
+        ai_strip_row.addWidget(self.btn_global_ai_apply)
+        ai_strip_row.addWidget(self.btn_global_ai_autofind)
+        ai_strip_row.addWidget(self.btn_jump_prop_cfg)
+        ai_strip_row.addWidget(self.btn_jump_ai_tab)
+        main_layout.addWidget(self.ai_global_strip)
 
         # ==================== 3 TABS TINH GỌN, TÁCH BIỆT RÕ RÀNG ====================
         self.tabs = QTabWidget()
@@ -343,36 +549,38 @@ class MT5AutoTraderWindow(QMainWindow):
         layout.setSpacing(6)
 
         # 1. Thanh điều khiển gọn trong 1 khung duy nhất + Phác đồ Acc Real tự động theo Vốn
-        ctrl_group = QGroupBox("BỘ ĐIỀU KHIỂN CHIẾN THUẬT ACC REAL THEO VỐN & AI HỌC MÔ HÌNH / CHỈ SỐ KỸ THUẬT")
+        ctrl_group = QGroupBox("BỘ ĐIỀU KHIỂN CHIẾN THUẬT & AI HỌC MÔ HÌNH / CHỈ SỐ KỸ THUẬT")
         ctrl_vbox = QVBoxLayout(ctrl_group)
-        ctrl_vbox.setSpacing(6)
+        ctrl_vbox.setContentsMargins(8, 8, 8, 6)
+        ctrl_vbox.setSpacing(5)
 
         row1 = QHBoxLayout()
+        row1.setSpacing(5)
 
-        lbl_cap = QLabel("💰 Vốn Acc Real ($):")
+        lbl_cap = QLabel("💰 Vốn ($):")
         lbl_cap.setStyleSheet("font-weight: bold; color: #4ade80;")
         self.inp_bt_cap = QDoubleSpinBox()
         self.inp_bt_cap.setRange(10.0, 1000000.0)
         self.inp_bt_cap.setDecimals(0)
         self.inp_bt_cap.setSingleStep(50.0)
-        self.inp_bt_cap.setFixedWidth(95)
+        self.inp_bt_cap.setFixedWidth(88)
         self.inp_bt_cap.editingFinished.connect(self.on_quick_capital_or_risk_changed)
 
-        lbl_risk = QLabel("🛡️ Rủi Ro (%):")
+        lbl_risk = QLabel("🛡️ Risk:")
         lbl_risk.setStyleSheet("font-weight: bold; color: #fb923c;")
         self.inp_bt_risk = QDoubleSpinBox()
         self.inp_bt_risk.setRange(0.2, 15.0)
         self.inp_bt_risk.setDecimals(1)
         self.inp_bt_risk.setSingleStep(0.5)
         self.inp_bt_risk.setSuffix(" %")
-        self.inp_bt_risk.setFixedWidth(74)
+        self.inp_bt_risk.setFixedWidth(70)
         self.inp_bt_risk.editingFinished.connect(self.on_quick_capital_or_risk_changed)
 
-        lbl_sc = QLabel("🎚️ Điểm Lọc:")
+        lbl_sc = QLabel("🎚️ Điểm:")
         lbl_sc.setStyleSheet("font-weight: bold; color: #a78bfa;")
         self.inp_bt_min_score = QSpinBox()
         self.inp_bt_min_score.setRange(45, 95)
-        self.inp_bt_min_score.setFixedWidth(62)
+        self.inp_bt_min_score.setFixedWidth(58)
         self.inp_bt_min_score.editingFinished.connect(self.on_quick_indicator_param_changed)
 
         lbl_rr = QLabel("⚖️ R:R:")
@@ -381,56 +589,53 @@ class MT5AutoTraderWindow(QMainWindow):
         self.inp_bt_rr.setRange(1.0, 10.0)
         self.inp_bt_rr.setDecimals(1)
         self.inp_bt_rr.setSingleStep(0.1)
-        self.inp_bt_rr.setFixedWidth(62)
+        self.inp_bt_rr.setFixedWidth(58)
         self.inp_bt_rr.editingFinished.connect(self.on_quick_indicator_param_changed)
 
-        lbl_m = QLabel("🎯 Phương Pháp:")
+        lbl_m = QLabel("🎯 PP:")
         lbl_m.setStyleSheet("font-weight: bold; color: #38bdf8;")
         self.cb_bt_method = QComboBox()
         for m_key, m_name in STRATEGY_METHODS.items():
             self.cb_bt_method.addItem(m_name, m_key)
+        self._configure_flexible_combo(self.cb_bt_method, min_chars=12, popup_min_w=520)
         self.cb_bt_method.currentIndexChanged.connect(self.on_bt_method_combo_changed)
 
-        lbl_tf = QLabel("⏱️ Khung Nến:")
+        lbl_tf = QLabel("⏱️ Khung:")
         lbl_tf.setStyleSheet("font-weight: bold; color: #f472b6;")
         self.cb_bt_tf = QComboBox()
         for tf_code, tf_label in BACKTEST_TIMEFRAMES.items():
             self.cb_bt_tf.addItem(tf_label, tf_code)
+        self._configure_flexible_combo(self.cb_bt_tf, min_chars=9, popup_min_w=440)
         self.cb_bt_tf.currentIndexChanged.connect(self.on_bt_tf_combo_changed)
 
-        lbl_h = QLabel("⏳ Chu Kỳ Học:")
+        lbl_h = QLabel("⏳ Thời Gian:")
         lbl_h.setStyleSheet("font-weight: bold; color: #fbbf24;")
         self.cb_bt_horizon = QComboBox()
         for h_days, h_label in BACKTEST_HORIZONS:
             self.cb_bt_horizon.addItem(h_label, h_days)
+        self._configure_flexible_combo(self.cb_bt_horizon, min_chars=9, popup_min_w=320)
         self.cb_bt_horizon.currentIndexChanged.connect(self.on_bt_horizon_combo_changed)
 
         row1.addWidget(lbl_cap)
         row1.addWidget(self.inp_bt_cap)
-        row1.addSpacing(4)
         row1.addWidget(lbl_risk)
         row1.addWidget(self.inp_bt_risk)
-        row1.addSpacing(4)
         row1.addWidget(lbl_sc)
         row1.addWidget(self.inp_bt_min_score)
-        row1.addSpacing(4)
         row1.addWidget(lbl_rr)
         row1.addWidget(self.inp_bt_rr)
-        row1.addSpacing(6)
         row1.addWidget(lbl_m)
         row1.addWidget(self.cb_bt_method, 3)
-        row1.addSpacing(6)
         row1.addWidget(lbl_tf)
         row1.addWidget(self.cb_bt_tf, 2)
-        row1.addSpacing(6)
         row1.addWidget(lbl_h)
         row1.addWidget(self.cb_bt_horizon, 2)
         ctrl_vbox.addLayout(row1)
 
         # Thanh Chọn Nhanh Danh Mục Cặp Tiền & Chỉ Số Mỹ (Forex / Vàng / US500 / NAS100 / US30 / BTC)
         sym_bar = QHBoxLayout()
-        sym_bar.setSpacing(6)
-        lbl_sym_bar = QLabel("🌐 Danh Mục:")
+        sym_bar.setSpacing(3)
+        lbl_sym_bar = QLabel("🌐 Mã:")
         lbl_sym_bar.setStyleSheet("font-weight: bold; color: #34d399;")
         sym_bar.addWidget(lbl_sym_bar)
 
@@ -452,8 +657,9 @@ class MT5AutoTraderWindow(QMainWindow):
             ["EURUSD", "GBPUSD", "USDJPY", "GBPJPY", "XAUUSD", "US500", "NAS100", "US30", "BTCUSD"],
         )
         self.cb_market_preset.addItem("✍️ Tùy Chỉnh Thủ Công (Tích chọn bên phải)", None)
+        self._configure_flexible_combo(self.cb_market_preset, min_chars=7, popup_min_w=460)
         self.cb_market_preset.currentIndexChanged.connect(self.on_market_preset_selected)
-        sym_bar.addWidget(self.cb_market_preset, 2)
+        sym_bar.addWidget(self.cb_market_preset, 1)
 
         self.symbol_checkboxes = {}
         quick_Order = [
@@ -464,14 +670,15 @@ class MT5AutoTraderWindow(QMainWindow):
             sp = get_instrument_spec(s_code)
             cat = sp.get("category", "FOREX")
             chk = QCheckBox(s_code)
+            chk.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
             if cat == "INDEX":
-                chk.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 12px;")
+                chk.setStyleSheet("QCheckBox { spacing: 2px; font-weight: bold; color: #38bdf8; font-size: 10.5px; }")
             elif cat == "GOLD":
-                chk.setStyleSheet("font-weight: bold; color: #fbbf24; font-size: 12px;")
+                chk.setStyleSheet("QCheckBox { spacing: 2px; font-weight: bold; color: #fbbf24; font-size: 10.5px; }")
             elif cat == "CRYPTO":
-                chk.setStyleSheet("font-weight: bold; color: #c084fc; font-size: 12px;")
+                chk.setStyleSheet("QCheckBox { spacing: 2px; font-weight: bold; color: #c084fc; font-size: 10.5px; }")
             else:
-                chk.setStyleSheet("color: #e2e8f0; font-size: 12px;")
+                chk.setStyleSheet("QCheckBox { spacing: 2px; color: #e2e8f0; font-size: 10.5px; }")
             ex_alias = sp.get("mt5_aliases", [s_code])[0]
             chk.setToolTip(
                 f"{sp.get('label', s_code)}\n"
@@ -482,49 +689,73 @@ class MT5AutoTraderWindow(QMainWindow):
             self.symbol_checkboxes[s_code] = chk
             sym_bar.addWidget(chk)
 
-        btn_apply_syms = QPushButton("✅ Áp Dụng Mã")
-        btn_apply_syms.setStyleSheet("background-color: #0d9488; padding: 5px 10px; font-size: 12px; font-weight: bold;")
+        btn_apply_syms = QPushButton("✅ Áp Dụng")
+        btn_apply_syms.setStyleSheet("background-color: #0d9488; padding: 4px 8px; font-size: 11px; font-weight: bold;")
         btn_apply_syms.clicked.connect(self.on_apply_quick_symbols_clicked)
         sym_bar.addWidget(btn_apply_syms)
         ctrl_vbox.addLayout(sym_bar)
 
-        # Thanh hiển thị Phác Đồ Acc Real Tự Động Theo Vốn Đầu Vào
+        # Thanh hiển thị Phác Đồ Acc Real Tự Động Theo Vốn Đầu Vào (Cố định chiều cao 2 dòng — Không giật layout)
         self.lbl_real_prescription = QLabel("")
         self.lbl_real_prescription.setWordWrap(True)
+        self._lock_dynamic_label(self.lbl_real_prescription, fixed_h=38 if self._compact_screen else 42)
         self.lbl_real_prescription.setStyleSheet(
             "background-color: #0f172a; color: #38bdf8; border: 1px solid #0284c7; "
-            "border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: bold;"
+            "border-radius: 6px; padding: 3px 8px; font-size: 11.5px; font-weight: bold;"
         )
         ctrl_vbox.addWidget(self.lbl_real_prescription)
 
         row2 = QHBoxLayout()
+        row2.setSpacing(6)
         self.btn_multi_horizon = QPushButton(
-            "📚 HUẤN LUYỆN AI ĐA CHU KỲ (LIGHTGBM + PYTORCH ATTENTION 18 CHIỀU • PA + VSA + S30)"
+            "🧠 Huấn Luyện Sâu AI 18D (LightGBM + PyTorch)"
         )
-        self.btn_multi_horizon.setStyleSheet("background-color: #7c3aed; padding: 8px 14px; font-size: 13px; font-weight: bold;")
+        self.btn_multi_horizon.setMinimumWidth(160)
+        self.btn_multi_horizon.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.btn_multi_horizon.setToolTip("Huấn luyện sâu AI 18 Chiều qua 12 chu kỳ (1 Tuần ➔ 10 Năm) với LightGBM 280 Cây + PyTorch Self-Attention")
+        self.btn_multi_horizon.setStyleSheet(
+            "background-color: #6d28d9; color: #fde047; border: 1px solid #c084fc; "
+            "padding: 6px 8px; font-size: 12px; font-weight: bold;"
+        )
         self.btn_multi_horizon.clicked.connect(self.run_multi_horizon_training_view)
 
         self.btn_synthesize = QPushButton(
-            "🧬 Đua Top 11 Chiến Thuật & Tổng Hợp AI (Gen +1)"
+            "🤖 AI Tự Chọn Phương Pháp & Khung Nến Tối Ưu"
         )
-        self.btn_synthesize.setStyleSheet("background-color: #059669; padding: 8px 14px; font-size: 13px;")
+        self.btn_synthesize.setMinimumWidth(180)
+        self.btn_synthesize.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.btn_synthesize.setToolTip(
+            "Dành cho người dùng chưa biết nên chọn Khung Nến hay Phương Pháp nào:\n"
+            "• AI tự động quét chéo toàn bộ 7 Chiến Thuật Tinh Hoa × Đa Khung Nến chuẩn Acc Real (M5, M15, H1).\n"
+            "• Loại bỏ nhiễu Spread của nến M1 và hiện tượng ăn may ít lệnh.\n"
+            "• Tự động chọn & đồng bộ cặp [Phương Pháp + Khung Nến] số #1 sang cả Backtest lẫn Chạy Live MT5!"
+        )
+        self.btn_synthesize.setStyleSheet(
+            "background-color: #059669; color: #ffffff; border: 2px solid #fde047; "
+            "padding: 6px 8px; font-size: 12px; font-weight: bold;"
+        )
         self.btn_synthesize.clicked.connect(
             lambda: self.run_strategy_tournament_view(days=self.current_backtest_days, auto_apply_best=True)
         )
 
-        self.btn_run_single = QPushButton("⚡ Backtest Nhanh Phương Pháp Đang Chọn")
-        self.btn_run_single.setStyleSheet("background-color: #2563eb; padding: 8px 12px;")
+        self.btn_run_single = QPushButton("⚡ Backtest Nhanh")
+        self.btn_run_single.setMinimumWidth(120)
+        self.btn_run_single.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.btn_run_single.setStyleSheet("background-color: #2563eb; padding: 6px 10px; font-size: 12px;")
         self.btn_run_single.clicked.connect(self.on_click_run_selected_backtest)
 
-        self.chk_use_ai = QCheckBox("🧠 Bật AI Nhận Diện Mô Hình & Chặn Bẫy Chỉ Số")
+        self.chk_use_ai = QCheckBox("🧠 Bật AI Chặn Bẫy")
         self.chk_use_ai.setChecked(True)
-        self.chk_use_ai.setStyleSheet("font-weight: bold; color: #4ade80;")
+        self.chk_use_ai.setToolTip("Bật bộ não AI 18 Chiều nhận diện mô hình nến & chặn bẫy chỉ số trước khi vào lệnh")
+        self.chk_use_ai.setStyleSheet(
+            "background-color: #1e1b4b; color: #fde047; border: 1px solid #a855f7; "
+            "border-radius: 6px; padding: 5px 8px; font-size: 11.5px; font-weight: bold;"
+        )
         self.chk_use_ai.stateChanged.connect(lambda _st: self._schedule_incremental_single_backtest())
 
         row2.addWidget(self.btn_multi_horizon, 2)
         row2.addWidget(self.btn_synthesize, 2)
         row2.addWidget(self.btn_run_single, 1)
-        row2.addSpacing(10)
         row2.addWidget(self.chk_use_ai)
         ctrl_vbox.addLayout(row2)
 
@@ -534,73 +765,93 @@ class MT5AutoTraderWindow(QMainWindow):
         self.pb_backtest = QProgressBar()
         self.pb_backtest.setRange(0, 100)
         self.pb_backtest.setValue(100)
-        self.pb_backtest.setFixedWidth(210)
+        self.pb_backtest.setFixedWidth(180)
         self.pb_backtest.setFixedHeight(18)
         self.pb_backtest.setStyleSheet(
             "QProgressBar { background-color: #0f172a; border: 1px solid #334155; border-radius: 5px; text-align: center; color: #f8fafc; font-weight: bold; font-size: 11px; }"
             "QProgressBar::chunk { background-color: #0284c7; border-radius: 4px; }"
         )
         self.lbl_bt_progress = QLabel("✅ Sẵn sàng — Thay đổi bất kỳ 1 chỉ số nào bên trên sẽ tự động tính lại đúng chỉ số đó (1 lần duy nhất).")
-        self.lbl_bt_progress.setStyleSheet("color: #93c5fd; font-size: 12px; font-weight: bold;")
+        self.lbl_bt_progress.setStyleSheet("color: #93c5fd; font-size: 11.5px; font-weight: bold;")
+        self._lock_dynamic_label(self.lbl_bt_progress, fixed_h=20)
         prog_row.addWidget(self.pb_backtest)
         prog_row.addWidget(self.lbl_bt_progress, 1)
         ctrl_vbox.addLayout(prog_row)
 
         layout.addWidget(ctrl_group)
 
-        # 2. Bốn Thẻ KPI Đánh Giá Độ Chính Xác AI & Kỳ Vọng Thực Chiến Acc Real
+        # 2. Bốn Thẻ KPI Đánh Giá Độ Chính Xác AI & Kỳ Vọng Thực Chiến Acc Real (Chia đều 4 cột cố định — Không nhảy ngang)
         kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(6)
         card1, self.kpi_compound = self._create_kpi_card(
-            "🛡️ KỲ VỌNG VỐN THỰC CHIẾN ACC REAL (KHÔNG LÃI ẢO)", "$50.00 ➔ $0.00", "#4ade80"
+            "🛡️ KỲ VỌNG VỐN THỰC CHIẾN ACC REAL", "$50.00 ➔ $0.00", "#4ade80"
         )
         card2, self.kpi_winrate = self._create_kpi_card(
-            "📊 ĐỘ CHÍNH XÁC QUYẾT ĐỊNH (WINRATE TRƯỚC ➔ SAU AI)", "0.0% ➔ 0.0% (0W / 0L)", "#38bdf8"
+            "📊 WINRATE & GIẢI PHẪU TP / TRAIL / BE / SL", "0.0% ➔ 0.0% (0W / 0L)", "#38bdf8"
         )
         card3, self.kpi_pf_dd = self._create_kpi_card(
-            "📈 PROFIT FACTOR (GỐC ➔ AI) & SỤT GIẢM TỐI ĐA", "PF: 0.00 ➔ 0.00 | Max DD: 0.0%", "#fbbf24"
+            "📈 PROFIT FACTOR & KIỂM ĐỊNH DD QUỸ", "PF: 0.00 ➔ 0.00 | Max DD: 0.0%", "#fbbf24"
         )
         card4, self.kpi_ai_gen = self._create_kpi_card(
-            "🧠 AI NHẬN DIỆN MÔ HÌNH & CHẶN BẪY CHỈ SỐ TƯƠNG ĐỒNG", "Gen #1 | Chặn 0 bẫy (0% chuẩn)", "#c084fc"
+            "🧠 TÍNH NĂNG AI CHẶN BẪY & CỨU VỐN", "Gen #1 | Chặn 0 bẫy (0% chuẩn)", "#fde047"
         )
-        kpi_row.addWidget(card1, 3)
-        kpi_row.addWidget(card2, 3)
-        kpi_row.addWidget(card3, 2)
-        kpi_row.addWidget(card4, 3)
+        card4.setStyleSheet(
+            "QFrame#KpiCard { background-color: #1f123b; border: 2px solid #a855f7; border-radius: 8px; padding: 4px 8px; }"
+        )
+        kpi_row.addWidget(card1, 1)
+        kpi_row.addWidget(card2, 1)
+        kpi_row.addWidget(card3, 1)
+        kpi_row.addWidget(card4, 1)
         layout.addLayout(kpi_row)
 
-        # 2.5. Khung PHƯƠNG ÁN GỢI Ý TỐI ƯU SAU BACKTEST + Nút Áp Dụng Nhanh 1 Chạm
+        # 2.5. Khung CỐ VẤN AI GỢI Ý TỐI ƯU SAU BACKTEST (Cố định chiều cao — Không bao giờ đẩy lệch 2 bảng bên dưới)
         self.rec_frame = QFrame()
+        self.rec_frame.setFixedHeight(68 if self._compact_screen else 76)
         self.rec_frame.setStyleSheet(
-            "background-color: #0d1f17; border: 1px solid #10b981; border-radius: 8px; padding: 5px 10px;"
+            "QFrame { background-color: #172013; border: 2px solid #f59e0b; border-radius: 9px; padding: 4px 10px; }"
         )
         rec_row = QHBoxLayout(self.rec_frame)
-        rec_row.setContentsMargins(8, 4, 8, 4)
+        rec_row.setContentsMargins(6, 3, 6, 3)
         rec_row.setSpacing(10)
+
+        self.lbl_rec_ai_badge = QLabel("🤖 GỢI Ý TỪ AI\n⚡ CỐ VẤN TỐI ƯU")
+        self.lbl_rec_ai_badge.setAlignment(Qt.AlignCenter)
+        self.lbl_rec_ai_badge.setFixedSize(124, 52 if self._compact_screen else 58)
+        self.lbl_rec_ai_badge.setStyleSheet(
+            "background-color: #78350f; color: #fde047; border: 1px solid #fbbf24; "
+            "border-radius: 7px; padding: 4px 6px; font-size: 11.5px; font-weight: bold;"
+        )
+
         self.lbl_bt_recommendation = QLabel(
-            "💡 <b>PHƯƠNG ÁN GỢI Ý SAU BACKTEST:</b> Đang phân tích dữ liệu lịch sử để đề xuất bộ chỉ số, danh mục mã & khung giờ tối ưu nhất..."
+            "💡 <b style='color:#fde047;'>GỢI Ý TỐI ƯU TỪ TRÍ TUỆ NHÂN TẠO:</b> Đang phân tích dữ liệu lịch sử để đề xuất bộ chỉ số, danh mục mã & khung giờ tối ưu nhất cho tài khoản..."
         )
         self.lbl_bt_recommendation.setWordWrap(True)
-        self.lbl_bt_recommendation.setStyleSheet("color: #e2e8f0; font-size: 12px; border: none;")
+        self._lock_dynamic_label(self.lbl_bt_recommendation, fixed_h=56 if self._compact_screen else 64)
+        self.lbl_bt_recommendation.setStyleSheet("color: #f8fafc; font-size: 12px; border: none;")
 
-        self.btn_apply_rec = QPushButton("✨ Áp Dụng Phương Án Gợi Ý Sang Live")
+        self.btn_apply_rec = QPushButton("✨ ÁP DỤNG GỢI Ý AI SANG LIVE")
+        self.btn_apply_rec.setFixedSize(212, 40 if self._compact_screen else 44)
         self.btn_apply_rec.setStyleSheet(
-            "background-color: #059669; color: #ffffff; font-weight: bold; padding: 8px 14px; border-radius: 6px; border: none;"
+            "background-color: #059669; color: #ffffff; font-weight: bold; font-size: 12px; "
+            "padding: 6px 12px; border-radius: 7px; border: 2px solid #34d399;"
         )
         self.btn_apply_rec.clicked.connect(self.on_apply_recommendation_clicked)
         self.btn_apply_rec.setEnabled(False)
 
+        rec_row.addWidget(self.lbl_rec_ai_badge)
         rec_row.addWidget(self.lbl_bt_recommendation, 1)
         rec_row.addWidget(self.btn_apply_rec)
         layout.addWidget(self.rec_frame)
 
         # 3. Splitter 2 Bảng: Bảng Xếp Hạng Tổng Hợp ở trên + Nhật Ký Lệnh Thực Chiến ở dưới
-        bt_splitter = QSplitter(Qt.Vertical)
+        self.bt_splitter = QSplitter(Qt.Vertical)
+        self.bt_splitter.setChildrenCollapsible(False)
 
         self.rank_group = QGroupBox(
-            "🏆 BẢNG ĐỐI CHIẾU ĐỘ CHÍNH XÁC QUYẾT ĐỊNH CỦA AI & CÁC PHƯƠNG PHÁP (Click dòng bất kỳ để xem chi tiết lệnh)"
+            "🏆 BẢNG XẾP HẠNG AI & CÁC PHƯƠNG PHÁP (Click dòng bất kỳ để chọn Phương Pháp + Khung Nến)"
         )
         rank_layout = QVBoxLayout(self.rank_group)
-        rank_layout.setContentsMargins(6, 8, 6, 6)
+        rank_layout.setContentsMargins(6, 6, 6, 4)
         self.tbl_strategy_ranking = QTableWidget(0, 9)
         self.tbl_strategy_ranking.setHorizontalHeaderLabels(
             [
@@ -609,23 +860,36 @@ class MT5AutoTraderWindow(QMainWindow):
                 "Khung & Số Lệnh",
                 "WR (Trước ➔ Sau AI)",
                 "PF (Trước ➔ Sau AI)",
-                "Chặn Bẫy Chỉ Số (% Chuẩn)",
+                "Chặn Bẫy (% Chuẩn)",
                 "Max DD",
                 "Số Dư Acc Real ($)",
-                "Lãi Ròng & ROI Thực Tế",
+                "Lãi Ròng & ROI",
             ]
         )
-        self.tbl_strategy_ranking.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.tbl_strategy_ranking.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self._configure_stable_table(
+            self.tbl_strategy_ranking,
+            {0: 108, 2: 148, 3: 132, 4: 124, 5: 146, 6: 82, 7: 142, 8: 156},
+            stretch_col=1,
+        )
         self.tbl_strategy_ranking.setAlternatingRowColors(True)
         self.tbl_strategy_ranking.setSelectionBehavior(QTableWidget.SelectRows)
         self.tbl_strategy_ranking.cellClicked.connect(self.on_ranking_table_row_clicked)
         rank_layout.addWidget(self.tbl_strategy_ranking)
-        bt_splitter.addWidget(self.rank_group)
+        self.bt_splitter.addWidget(self.rank_group)
 
-        self.trades_group = QGroupBox("📋 NHẬT KÝ TỪNG LỆNH LÃI KÉP (Lot tự động tăng theo Số dư)")
+        self.trades_group = QGroupBox("📋 NHẬT KÝ CHI TIẾT TỪNG LỆNH LÃI KÉP")
         trades_layout = QVBoxLayout(self.trades_group)
-        trades_layout.setContentsMargins(6, 8, 6, 6)
+        trades_layout.setContentsMargins(6, 6, 6, 4)
+        trades_layout.setSpacing(3)
+
+        self.lbl_trades_summary = QLabel("📊 Đang tổng hợp thống kê chi tiết lệnh theo từng cặp tiền...")
+        self.lbl_trades_summary.setStyleSheet(
+            "background-color: #0f172a; color: #7dd3fc; border: 1px solid #1e3a5f; "
+            "border-radius: 4px; padding: 2px 8px; font-size: 11.5px; font-weight: bold;"
+        )
+        self._lock_dynamic_label(self.lbl_trades_summary, fixed_h=22)
+        trades_layout.addWidget(self.lbl_trades_summary)
+
         self.tbl_bt = QTableWidget(0, 11)
         self.tbl_bt.setHorizontalHeaderLabels(
             [
@@ -642,14 +906,17 @@ class MT5AutoTraderWindow(QMainWindow):
                 "Số Dư Lãi Kép ($) & Lý Do Vào Lệnh / AI",
             ]
         )
-        self.tbl_bt.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.tbl_bt.horizontalHeader().setSectionResizeMode(10, QHeaderView.Stretch)
+        self._configure_stable_table(
+            self.tbl_bt,
+            {0: 66, 1: 100, 2: 100, 3: 80, 4: 56, 5: 84, 6: 158, 7: 72, 8: 138, 9: 94},
+            stretch_col=10,
+        )
         self.tbl_bt.setAlternatingRowColors(True)
         trades_layout.addWidget(self.tbl_bt)
-        bt_splitter.addWidget(self.trades_group)
+        self.bt_splitter.addWidget(self.trades_group)
 
-        bt_splitter.setSizes([215, 340])
-        layout.addWidget(bt_splitter, 1)
+        self.bt_splitter.setSizes([185, 330] if self._compact_screen else [215, 360])
+        layout.addWidget(self.bt_splitter, 1)
 
         self.tabs.addTab(tab, "📈 1. Backtest Lãi Kép & Siêu Phương Pháp AI")
 
@@ -662,53 +929,125 @@ class MT5AutoTraderWindow(QMainWindow):
         layout.setSpacing(6)
 
         live_bar = QHBoxLayout()
+        live_bar.setSpacing(6)
         self.lbl_live_equity = QLabel("💰 Số dư MT5: Chưa kết nối — Đang hiển thị Radar theo dữ liệu gần nhất")
-        self.lbl_live_equity.setStyleSheet("font-size: 13px; font-weight: bold; color: #4ade80;")
+        self.lbl_live_equity.setStyleSheet("font-size: 12.5px; font-weight: bold; color: #4ade80;")
+        self._lock_dynamic_label(self.lbl_live_equity, fixed_h=24)
 
-        lbl_live_m = QLabel("🎯 Phương Pháp Live:")
+        lbl_live_m = QLabel("🎯 PP:")
         lbl_live_m.setStyleSheet("font-weight: bold; color: #38bdf8;")
         self.cb_live_method = QComboBox()
         for m_key, m_name in STRATEGY_METHODS.items():
             short_m_name = m_name.split("(")[0].strip()
             self.cb_live_method.addItem(short_m_name, m_key)
-        self.cb_live_method.setMinimumWidth(255)
-        self.cb_live_method.setToolTip("Chọn trực tiếp Phương Pháp Giao Dịch cho chế độ Chạy Live (đồng bộ tức thì, không cần quay lại Tab Backtest)")
+        self._configure_flexible_combo(self.cb_live_method, min_chars=12, popup_min_w=440)
+        self.cb_live_method.setMaximumWidth(260)
+        self.cb_live_method.setToolTip("Chọn trực tiếp Phương Pháp Giao Dịch cho chế độ Chạy Live (đồng bộ tức thì với Tab Backtest)")
         self.cb_live_method.currentIndexChanged.connect(self.on_live_method_combo_changed)
+
+        lbl_live_tf = QLabel("⏱️ Khung:")
+        lbl_live_tf.setStyleSheet("font-weight: bold; color: #f472b6;")
+        self.cb_live_tf = QComboBox()
+        live_tf_items = [
+            ("AUTO", "🤖 AI Tự Động"),
+            ("M5", "⚡ Nến M5"),
+            ("M15", "📊 Nến M15"),
+            ("H1", "🏛️ Nến H1"),
+            ("M1", "🔥 Nến M1"),
+        ]
+        for tf_k, tf_txt in live_tf_items:
+            self.cb_live_tf.addItem(tf_txt, tf_k)
+        self.cb_live_tf.setFixedWidth(122)
+        self.cb_live_tf.setToolTip("Khung nến vào lệnh trực tiếp trên MT5 (đồng bộ tự động khi AI chọn Khung Nến Tối Ưu)")
+        self.cb_live_tf.currentIndexChanged.connect(self.on_live_tf_combo_changed)
 
         lbl_sens = QLabel("⚡ Độ Nhạy:")
         lbl_sens.setStyleSheet("font-weight: bold; color: #fbbf24;")
         self.cb_sensitivity = QComboBox()
         for s_key, s_label in SENSITIVITY_MODES.items():
             self.cb_sensitivity.addItem(s_label, s_key)
-        self.cb_sensitivity.setMinimumWidth(235)
+        self._configure_flexible_combo(self.cb_sensitivity, min_chars=10, popup_min_w=360)
+        self.cb_sensitivity.setMaximumWidth(210)
         self.cb_sensitivity.currentIndexChanged.connect(self.on_sensitivity_mode_changed)
 
-        btn_inspect_now = QPushButton("🔍 Kiểm Tra Ngay")
-        btn_inspect_now.setStyleSheet("background-color: #7c3aed; padding: 6px 10px;")
+        btn_inspect_now = QPushButton("🔍 Kiểm Tra")
+        btn_inspect_now.setStyleSheet("background-color: #7c3aed; padding: 5px 9px;")
         btn_inspect_now.clicked.connect(self.on_manual_inspect_all)
 
-        btn_sync_mt5 = QPushButton("🔄 Đồng Bộ Nến")
-        btn_sync_mt5.setStyleSheet("background-color: #0369a1; padding: 6px 10px;")
+        btn_sync_mt5 = QPushButton("🔄 Đồng Bộ")
+        btn_sync_mt5.setStyleSheet("background-color: #0369a1; padding: 5px 9px;")
         btn_sync_mt5.clicked.connect(self.on_click_sync_live_candles_only)
 
-        btn_test_order = QPushButton("🎯 Test 0.01 Lot")
-        btn_test_order.setStyleSheet("background-color: #ea580c; padding: 6px 10px;")
+        btn_test_order = QPushButton("🎯 Test 0.01")
+        btn_test_order.setStyleSheet("background-color: #ea580c; padding: 5px 9px;")
         btn_test_order.clicked.connect(self.fire_test_order_mt5)
 
-        live_bar.addWidget(self.lbl_live_equity, 1)
+        live_bar.addWidget(self.lbl_live_equity, 3)
         live_bar.addWidget(lbl_live_m)
-        live_bar.addWidget(self.cb_live_method)
+        live_bar.addWidget(self.cb_live_method, 2)
+        live_bar.addWidget(lbl_live_tf)
+        live_bar.addWidget(self.cb_live_tf)
         live_bar.addWidget(lbl_sens)
-        live_bar.addWidget(self.cb_sensitivity)
+        live_bar.addWidget(self.cb_sensitivity, 1)
         live_bar.addWidget(btn_inspect_now)
         live_bar.addWidget(btn_sync_mt5)
         live_bar.addWidget(btn_test_order)
         layout.addLayout(live_bar)
 
-        live_splitter = QSplitter(Qt.Vertical)
+        # Thanh Giám Sát Tự Nhận Diện Quỹ Prop Firm / Sàn MT5 (Cố định chiều cao — Không giật bảng Radar)
+        self.lbl_live_prop_guard = QLabel("")
+        self.lbl_live_prop_guard.setWordWrap(True)
+        self._lock_dynamic_label(self.lbl_live_prop_guard, fixed_h=30 if self._compact_screen else 34)
+        self.lbl_live_prop_guard.setStyleSheet(
+            "background-color: #0b192c; color: #7dd3fc; border: 1px solid #0284c7; "
+            "border-radius: 6px; padding: 3px 10px; font-size: 11.5px; font-weight: bold;"
+        )
+        layout.addWidget(self.lbl_live_prop_guard)
 
-        self.scanner_group = QGroupBox(f"📡 RADAR TÍN HIỆU TRỰC TIẾP ({', '.join(self.config.symbols)})")
+        # ==================== BẢNG CỐ VẤN AI TRỰC TIẾP & GỢI Ý HÀNH ĐỘNG (CỐ ĐỊNH CHIỀU CAO) ====================
+        self.live_ai_advisor_frame = QFrame()
+        self.live_ai_advisor_frame.setFixedHeight(62 if self._compact_screen else 68)
+        self.live_ai_advisor_frame.setStyleSheet(
+            "QFrame { background-color: #171130; border: 2px solid #8b5cf6; border-radius: 9px; padding: 3px 8px; }"
+        )
+        live_ai_row = QHBoxLayout(self.live_ai_advisor_frame)
+        live_ai_row.setContentsMargins(6, 3, 6, 3)
+        live_ai_row.setSpacing(10)
+
+        self.lbl_live_ai_badge = QLabel("🤖 CỐ VẤN AI LIVE\n⚡ GỢI Ý TRỰC TIẾP")
+        self.lbl_live_ai_badge.setAlignment(Qt.AlignCenter)
+        self.lbl_live_ai_badge.setFixedSize(134, 48 if self._compact_screen else 52)
+        self.lbl_live_ai_badge.setStyleSheet(
+            "background-color: #4c1d95; color: #fde047; border: 1px solid #c084fc; "
+            "border-radius: 7px; padding: 4px 6px; font-size: 11.5px; font-weight: bold;"
+        )
+
+        self.lbl_live_ai_advice = QLabel(
+            "🤖 <b style='color:#fde047;'>CỐ VẤN AI TRỰC TIẾP:</b> Đang quét toàn bộ chỉ báo 18 chiều (LightGBM + PyTorch Attention + VSA + ICT-B2) để tìm điểm vào lệnh an toàn nhất..."
+        )
+        self.lbl_live_ai_advice.setWordWrap(True)
+        self._lock_dynamic_label(self.lbl_live_ai_advice, fixed_h=50 if self._compact_screen else 56)
+        self.lbl_live_ai_advice.setStyleSheet("color: #f8fafc; font-size: 12px; border: none;")
+
+        self.btn_live_ai_action = QPushButton("📌 Ghim Phân Tích AI Top #1")
+        self.btn_live_ai_action.setFixedSize(204, 38 if self._compact_screen else 42)
+        self.btn_live_ai_action.setStyleSheet(
+            "background-color: #6d28d9; color: #fde047; font-weight: bold; font-size: 11.5px; "
+            "padding: 6px 10px; border-radius: 7px; border: 1px solid #c084fc;"
+        )
+        self.btn_live_ai_action.clicked.connect(self.on_live_ai_action_clicked)
+
+        live_ai_row.addWidget(self.lbl_live_ai_badge)
+        live_ai_row.addWidget(self.lbl_live_ai_advice, 1)
+        live_ai_row.addWidget(self.btn_live_ai_action)
+        layout.addWidget(self.live_ai_advisor_frame)
+
+        self.live_splitter = QSplitter(Qt.Vertical)
+        self.live_splitter.setChildrenCollapsible(False)
+
+        self.scanner_group = QGroupBox("📡 RADAR TÍN HIỆU AI TRỰC TIẾP")
         s_layout = QVBoxLayout(self.scanner_group)
+        s_layout.setContentsMargins(6, 6, 6, 4)
         self.tbl_scanner = QTableWidget(0, 11)
         self.tbl_scanner.setHorizontalHeaderLabels(
             [
@@ -718,22 +1057,26 @@ class MT5AutoTraderWindow(QMainWindow):
                 "Xu Hướng",
                 "ADX",
                 "RSI",
-                "Điểm Hội Tụ",
-                "Tỉ Lệ Win %",
+                "Điểm AI & KT",
+                "🧠 AI Win %",
                 "SL / TP Dự Kiến",
-                "Lot Lãi Kép",
-                "Quyết Định Thực Thi (Vì Sao Vào / Chờ / Chặn) & Lý Do",
+                "Lot AI",
+                "🤖 Phán Quyết & Gợi Ý Của AI (Vì Sao Vào / Chờ / Chặn Bẫy)",
             ]
         )
-        self.tbl_scanner.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.tbl_scanner.horizontalHeader().setSectionResizeMode(10, QHeaderView.Stretch)
+        self._configure_stable_table(
+            self.tbl_scanner,
+            {0: 84, 1: 92, 2: 68, 3: 82, 4: 54, 5: 54, 6: 88, 7: 84, 8: 132, 9: 66},
+            stretch_col=10,
+        )
         self.tbl_scanner.setAlternatingRowColors(True)
         self.tbl_scanner.cellClicked.connect(self.on_scanner_row_clicked)
         s_layout.addWidget(self.tbl_scanner)
-        live_splitter.addWidget(self.scanner_group)
+        self.live_splitter.addWidget(self.scanner_group)
 
-        self.pos_group = QGroupBox("⚡ LỆNH ĐANG MỞ TRÊN EXNESS MT5 (Phân Tích Chart Live & Chiến Thuật SL/Trailing Tự Động)")
+        self.pos_group = QGroupBox("⚡ LỆNH ĐANG MỞ TRÊN MT5 & CHIẾN THUẬT SL / TRAILING TỰ ĐỘNG")
         p_layout = QVBoxLayout(self.pos_group)
+        p_layout.setContentsMargins(6, 6, 6, 4)
         self.tbl_positions = QTableWidget(0, 11)
         self.tbl_positions.setHorizontalHeaderLabels(
             [
@@ -750,58 +1093,137 @@ class MT5AutoTraderWindow(QMainWindow):
                 "Phân Tích Chart & Chiến Thuật Live",
             ]
         )
-        self.tbl_positions.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.tbl_positions.horizontalHeader().setSectionResizeMode(10, QHeaderView.Stretch)
+        self._configure_stable_table(
+            self.tbl_positions,
+            {0: 84, 1: 80, 2: 56, 3: 78, 4: 86, 5: 86, 6: 86, 7: 86, 8: 78, 9: 146},
+            stretch_col=10,
+        )
         self.tbl_positions.setAlternatingRowColors(True)
         p_layout.addWidget(self.tbl_positions)
-        live_splitter.addWidget(self.pos_group)
+        self.live_splitter.addWidget(self.pos_group)
 
-        bottom_splitter = QSplitter(Qt.Horizontal)
+        self.bottom_splitter = QSplitter(Qt.Horizontal)
+        self.bottom_splitter.setChildrenCollapsible(False)
 
         report_group = QGroupBox(
-            "🧠 PHÂN TÍCH LỆNH ĐANG CHẠY, LỆNH THUA & RADAR CHI TIẾT (Click 1 dòng ở Radar để ghim lên đầu)"
+            "🧠 PHÂN TÍCH CHI TIẾT LỆNH & RADAR (Click 1 dòng Radar để ghim)"
         )
         r_layout = QVBoxLayout(report_group)
         self.txt_scan_report = QTextEdit()
         self.txt_scan_report.setReadOnly(True)
         self.txt_scan_report.setStyleSheet("font-family: Consolas, 'Courier New', monospace; font-size: 12px;")
         self.txt_scan_report.setPlainText(
-            "⏳ Đang chờ chu kỳ quét hoặc bấm [🔍 Kiểm Tra & Phân Tích Ngay] để xem chi tiết từng chỉ số, "
+            "⏳ Đang chờ chu kỳ quét hoặc bấm [🔍 Kiểm Tra] để xem chi tiết từng chỉ số, "
             "trend, lý do vì sao vào được / không vào được và tỉ lệ Win % dự kiến..."
         )
         r_layout.addWidget(self.txt_scan_report)
-        bottom_splitter.addWidget(report_group)
+        self.bottom_splitter.addWidget(report_group)
 
         log_group = QGroupBox("📝 NHẬT KÝ HOẠT ĐỘNG HỆ THỐNG")
         l_layout = QVBoxLayout(log_group)
         self.txt_log = QTextEdit()
         self.txt_log.setReadOnly(True)
         l_layout.addWidget(self.txt_log)
-        bottom_splitter.addWidget(log_group)
+        self.bottom_splitter.addWidget(log_group)
 
-        bottom_splitter.setSizes([640, 420])
-        live_splitter.addWidget(bottom_splitter)
+        self.bottom_splitter.setSizes([640, 420])
+        self.live_splitter.addWidget(self.bottom_splitter)
 
-        live_splitter.setSizes([205, 130, 235])
-        layout.addWidget(live_splitter, 1)
+        self.live_splitter.setSizes([190, 115, 220] if self._compact_screen else [205, 130, 235])
+        layout.addWidget(self.live_splitter, 1)
 
-        self.tabs.addTab(tab, "🚀 2. Giao Dịch Thực Tế Exness MT5 (Live)")
+        self.tabs.addTab(tab, "🚀 2. Giao Dịch Thực Tế MT5 (Cá Nhân & Trade Quỹ)")
 
     # -------------------------------------------------------------------------
-    # TAB 3: CÔNG THỨC SIÊU PHƯƠNG PHÁP AI & CẤU HÌNH GỌN
+    # TAB 3: TRUNG TÂM TÍNH NĂNG TRÍ TUỆ NHÂN TẠO (AI) & CẤU HÌNH GỌN
     # -------------------------------------------------------------------------
+    def _create_ai_feature_showcase_card(self, border_color: str, bg_color: str) -> QLabel:
+        lbl = QLabel("")
+        lbl.setWordWrap(True)
+        self._lock_dynamic_label(lbl)
+        lbl.setStyleSheet(
+            f"background-color: {bg_color}; color: #f8fafc; border: 1.5px solid {border_color}; "
+            "border-radius: 8px; padding: 6px 9px; font-size: 11.5px;"
+        )
+        return lbl
+
     def _build_tab_ai_and_settings(self):
         tab = QWidget()
         layout = QHBoxLayout(tab)
         layout.setSpacing(10)
 
-        # Cột Trái: Công Thức Siêu Phương Pháp Tổng Hợp AI & Ký Ức Đã Học
-        ai_box = QGroupBox("👑 CÔNG THỨC SIÊU PHƯƠNG PHÁP TỔNG HỢP AI & KÝ ỨC TỰ HỌC (ai_memory.json)")
+        # Cột Trái: Trung Tâm Tính Năng AI, Trọng Số 18D, Gợi Ý Tự Sửa Sai & Ký Ức Đã Học
+        ai_box = QGroupBox("👑 TRUNG TÂM TÍNH NĂNG AI QUANT 18D & KÝ ỨC TỰ HỌC")
         ai_layout = QVBoxLayout(ai_box)
+        ai_layout.setSpacing(6)
 
+        ai_top_bar = QHBoxLayout()
         self.lbl_ai_stats = QLabel("Đang tải trạng thái Bộ Não AI...")
-        self.lbl_ai_stats.setStyleSheet("font-size: 13px; font-weight: bold; color: #fbbf24;")
-        ai_layout.addWidget(self.lbl_ai_stats)
+        self._lock_dynamic_label(self.lbl_ai_stats)
+        self.lbl_ai_stats.setStyleSheet(
+            "background-color: #1e1b4b; color: #fde047; border: 1px solid #8b5cf6; "
+            "border-radius: 6px; padding: 5px 8px; font-size: 12px; font-weight: bold;"
+        )
+
+        btn_tab3_evolve = QPushButton("🤖 AI Tự Chọn Khung & PP")
+        btn_tab3_evolve.setStyleSheet(
+            "background-color: #059669; color: #ffffff; border: 1px solid #fde047; "
+            "padding: 5px 9px; font-size: 11px; font-weight: bold; border-radius: 6px;"
+        )
+        btn_tab3_evolve.clicked.connect(
+            lambda: (self.tabs.setCurrentIndex(0), self.run_strategy_tournament_view(days=self.current_backtest_days, auto_apply_best=True))
+        )
+
+        btn_tab3_train18 = QPushButton("🧠 Huấn Luyện 18D")
+        btn_tab3_train18.setStyleSheet(
+            "background-color: #6d28d9; color: #fde047; border: 1px solid #c084fc; "
+            "padding: 5px 9px; font-size: 11px; font-weight: bold; border-radius: 6px;"
+        )
+        btn_tab3_train18.clicked.connect(
+            lambda: (self.tabs.setCurrentIndex(0), self.run_multi_horizon_training_view())
+        )
+
+        ai_top_bar.addWidget(self.lbl_ai_stats, 1)
+        ai_top_bar.addWidget(btn_tab3_evolve)
+        ai_top_bar.addWidget(btn_tab3_train18)
+        ai_layout.addLayout(ai_top_bar)
+
+        # Lưới 4 Thẻ Nổi Bật Các Công Nghệ Cốt Lõi Của AI
+        feat_grid = QGridLayout()
+        feat_grid.setSpacing(6)
+        self.lbl_ai_feat_lgbm = self._create_ai_feature_showcase_card("#8b5cf6", "#1a1230")
+        self.lbl_ai_feat_torch = self._create_ai_feature_showcase_card("#38bdf8", "#0d1f33")
+        self.lbl_ai_feat_shield = self._create_ai_feature_showcase_card("#f59e0b", "#271a07")
+        self.lbl_ai_feat_memory = self._create_ai_feature_showcase_card("#10b981", "#07261b")
+        feat_grid.addWidget(self.lbl_ai_feat_lgbm, 0, 0)
+        feat_grid.addWidget(self.lbl_ai_feat_torch, 0, 1)
+        feat_grid.addWidget(self.lbl_ai_feat_shield, 1, 0)
+        feat_grid.addWidget(self.lbl_ai_feat_memory, 1, 1)
+        ai_layout.addLayout(feat_grid)
+
+        # Thanh Trọng Số Chỉ Báo 18 Chiều AI Đang Ưu Tiên Nhất
+        self.lbl_ai_feature_bars = QLabel("")
+        self.lbl_ai_feature_bars.setWordWrap(True)
+        self._lock_dynamic_label(self.lbl_ai_feature_bars)
+        self.lbl_ai_feature_bars.setStyleSheet(
+            "background-color: #0f172a; color: #e2e8f0; border: 1px solid #475569; "
+            "border-radius: 7px; padding: 5px 8px; font-size: 11.5px;"
+        )
+        ai_layout.addWidget(self.lbl_ai_feature_bars)
+
+        # Hộp GỢI Ý CHIẾN LƯỢC TỪ KÝ ỨC AI & BÀI HỌC TỰ SỬA SAI
+        self.ai_tab3_advice_frame = QFrame()
+        self.ai_tab3_advice_frame.setStyleSheet(
+            "QFrame { background-color: #271a05; border: 2px solid #fbbf24; border-radius: 8px; padding: 5px 8px; }"
+        )
+        adv_vbox = QVBoxLayout(self.ai_tab3_advice_frame)
+        adv_vbox.setContentsMargins(6, 4, 6, 4)
+        self.lbl_ai_tab3_suggestions = QLabel("")
+        self.lbl_ai_tab3_suggestions.setWordWrap(True)
+        self._lock_dynamic_label(self.lbl_ai_tab3_suggestions)
+        self.lbl_ai_tab3_suggestions.setStyleSheet("color: #f8fafc; font-size: 12px; border: none;")
+        adv_vbox.addWidget(self.lbl_ai_tab3_suggestions)
+        ai_layout.addWidget(self.ai_tab3_advice_frame)
 
         self.txt_ai_rules = QTextEdit()
         self.txt_ai_rules.setReadOnly(True)
@@ -809,11 +1231,179 @@ class MT5AutoTraderWindow(QMainWindow):
 
         layout.addWidget(ai_box, 6)
 
-        # Cột Phải: Cấu Hình Tinh Gọn (Không còn các nút trùng lặp hay mục tiêu trần)
-        cfg_box = QGroupBox("⚙️ CẤU HÌNH QUẢN LÝ VỐN LÃI KÉP & TÀI KHOẢN MT5")
+        # Cột Phải: Bảng Tự Động Nhận Diện Quỹ Prop Firm / Sàn MT5 & Cấu Hình Quản Lý Vốn (Có Cuộn Mượt)
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        right_scroll.setFrameShape(QFrame.NoFrame)
+        right_container = QWidget()
+        right_vbox = QVBoxLayout(right_container)
+        right_vbox.setContentsMargins(0, 0, 4, 0)
+        right_vbox.setSpacing(8)
+
+        # 1. Hộp CHẾ ĐỘ TRADE QUỸ (PROP FIRM) & TỰ ĐỘNG NHẬN DIỆN QUỸ / SÀN MT5
+        prop_box = QGroupBox("🏛️ TRADE QUỸ (PROP FIRM) & TỰ NHẬN DIỆN QUỸ / SÀN MT5")
+        prop_box.setStyleSheet(
+            "QGroupBox { border: 2px solid #0284c7; border-radius: 8px; margin-top: 8px; padding-top: 12px; "
+            "font-weight: bold; color: #7dd3fc; background-color: #0c192c; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; }"
+        )
+        p_vbox = QVBoxLayout(prop_box)
+        p_vbox.setSpacing(6)
+
+        det_row = QHBoxLayout()
+        self.lbl_detected_broker = QLabel("🔍 Nhận diện MT5: Đang chờ kết nối MT5...")
+        self.lbl_detected_broker.setWordWrap(True)
+        self._lock_dynamic_label(self.lbl_detected_broker)
+        self.lbl_detected_broker.setStyleSheet(
+            "background-color: #0f172a; color: #fde047; border: 1px solid #38bdf8; "
+            "border-radius: 5px; padding: 4px 8px; font-size: 11.5px; font-weight: bold;"
+        )
+        btn_redetect_prop = QPushButton("🔍 Nhận Diện MT5")
+        btn_redetect_prop.setToolTip("Đọc lại Server / Company từ MT5 đang mở để tự động nhận diện Quỹ hoặc Sàn và áp dụng luật!")
+        btn_redetect_prop.setStyleSheet("background-color: #0284c7; padding: 5px 10px; font-size: 11.5px;")
+        btn_redetect_prop.clicked.connect(self.on_redetect_mt5_prop_clicked)
+        det_row.addWidget(self.lbl_detected_broker, 1)
+        det_row.addWidget(btn_redetect_prop)
+        p_vbox.addLayout(det_row)
+
+        self.cb_prop_profile = QComboBox()
+        for pk, pinfo in PROP_FIRM_PROFILES.items():
+            self.cb_prop_profile.addItem(pinfo["label"], pk)
+        self._configure_flexible_combo(self.cb_prop_profile, min_chars=12, popup_min_w=540)
+        self.cb_prop_profile.currentIndexChanged.connect(self.on_prop_profile_combo_changed)
+        p_vbox.addWidget(self.cb_prop_profile)
+
+        self.chk_is_prop_firm = QCheckBox("🛡️ Bật Cầu Chì Luật Quỹ (Daily/Max DD, Tin Đỏ, Min-Hold)")
+        self.chk_is_prop_firm.setMinimumWidth(0)
+        self.chk_is_prop_firm.setStyleSheet("font-weight: bold; color: #4ade80; font-size: 11.5px;")
+        self.chk_is_prop_firm.stateChanged.connect(self._on_manual_prop_field_tweaked)
+        p_vbox.addWidget(self.chk_is_prop_firm)
+
+        p_grid = QGridLayout()
+        p_grid.setHorizontalSpacing(8)
+        p_grid.setVerticalSpacing(6)
+
+        self.inp_prop_base_cap = QDoubleSpinBox()
+        self.inp_prop_base_cap.setRange(100.0, 2000000.0)
+        self.inp_prop_base_cap.setDecimals(0)
+        self.inp_prop_base_cap.setSingleStep(1000.0)
+        self.inp_prop_base_cap.setPrefix("$ ")
+        self.inp_prop_base_cap.valueChanged.connect(self._on_manual_prop_field_tweaked)
+
+        self.cb_prop_dd_type = QComboBox()
+        self.cb_prop_dd_type.addItem("📌 Static DD (Từ vốn gốc Quỹ)", "STATIC")
+        self.cb_prop_dd_type.addItem("📈 Trailing DD (Trượt theo đỉnh Equity)", "TRAILING")
+        self.cb_prop_dd_type.currentIndexChanged.connect(self._on_manual_prop_field_tweaked)
+
+        self.inp_prop_firm_daily = QDoubleSpinBox()
+        self.inp_prop_firm_daily.setRange(1.0, 100.0)
+        self.inp_prop_firm_daily.setDecimals(1)
+        self.inp_prop_firm_daily.setSingleStep(0.5)
+        self.inp_prop_firm_daily.setSuffix(" %")
+        self.inp_prop_firm_daily.valueChanged.connect(self._on_manual_prop_field_tweaked)
+
+        self.inp_daily_dd = QDoubleSpinBox()
+        self.inp_daily_dd.setRange(0.5, 50.0)
+        self.inp_daily_dd.setDecimals(1)
+        self.inp_daily_dd.setSingleStep(0.2)
+        self.inp_daily_dd.setSuffix(" %")
+        self.inp_daily_dd.valueChanged.connect(self._on_manual_prop_field_tweaked)
+
+        self.inp_prop_firm_total = QDoubleSpinBox()
+        self.inp_prop_firm_total.setRange(2.0, 100.0)
+        self.inp_prop_firm_total.setDecimals(1)
+        self.inp_prop_firm_total.setSingleStep(0.5)
+        self.inp_prop_firm_total.setSuffix(" %")
+        self.inp_prop_firm_total.valueChanged.connect(self._on_manual_prop_field_tweaked)
+
+        self.inp_total_dd = QDoubleSpinBox()
+        self.inp_total_dd.setRange(1.0, 60.0)
+        self.inp_total_dd.setDecimals(1)
+        self.inp_total_dd.setSingleStep(0.5)
+        self.inp_total_dd.setSuffix(" %")
+        self.inp_total_dd.valueChanged.connect(self._on_manual_prop_field_tweaked)
+
+        self.inp_prop_target = QDoubleSpinBox()
+        self.inp_prop_target.setRange(0.0, 100.0)
+        self.inp_prop_target.setDecimals(1)
+        self.inp_prop_target.setSingleStep(0.5)
+        self.inp_prop_target.setSuffix(" %")
+        self.inp_prop_target.setToolTip("Đặt = 0% nếu là tài khoản Live Funded không còn giới hạn Target")
+        self.inp_prop_target.valueChanged.connect(self._on_manual_prop_field_tweaked)
+
+        self.inp_prop_max_open_risk = QDoubleSpinBox()
+        self.inp_prop_max_open_risk.setRange(0.3, 15.0)
+        self.inp_prop_max_open_risk.setDecimals(1)
+        self.inp_prop_max_open_risk.setSingleStep(0.2)
+        self.inp_prop_max_open_risk.setSuffix(" %")
+        self.inp_prop_max_open_risk.valueChanged.connect(self._on_manual_prop_field_tweaked)
+
+        self.inp_prop_consistency = QDoubleSpinBox()
+        self.inp_prop_consistency.setRange(0.0, 50.0)
+        self.inp_prop_consistency.setDecimals(1)
+        self.inp_prop_consistency.setSingleStep(0.5)
+        self.inp_prop_consistency.setSuffix(" %")
+        self.inp_prop_consistency.setToolTip("Trần lợi nhuận tối đa 1 ngày theo luật Consistency (Đặt = 0% nếu Quỹ không yêu cầu)")
+        self.inp_prop_consistency.valueChanged.connect(self._on_manual_prop_field_tweaked)
+
+        self.inp_news_mins = QSpinBox()
+        self.inp_news_mins.setRange(1, 120)
+        self.inp_news_mins.setSuffix(" phút")
+        self.inp_news_mins.valueChanged.connect(self._on_manual_prop_field_tweaked)
+
+        self.inp_prop_min_hold = QSpinBox()
+        self.inp_prop_min_hold.setRange(0, 600)
+        self.inp_prop_min_hold.setSingleStep(15)
+        self.inp_prop_min_hold.setSuffix(" giây")
+        self.inp_prop_min_hold.setToolTip("Chống vi phạm luật cấm đóng lệnh lướt sóng dưới 60s–140s của một số Quỹ")
+        self.inp_prop_min_hold.valueChanged.connect(self._on_manual_prop_field_tweaked)
+
+        p_grid.addWidget(QLabel("Vốn Gói Quỹ:"), 0, 0)
+        p_grid.addWidget(self.inp_prop_base_cap, 0, 1)
+        p_grid.addWidget(QLabel("Kiểu Max DD:"), 0, 2)
+        p_grid.addWidget(self.cb_prop_dd_type, 0, 3)
+
+        p_grid.addWidget(QLabel("Trần Ngày Quỹ:"), 1, 0)
+        p_grid.addWidget(self.inp_prop_firm_daily, 1, 1)
+        p_grid.addWidget(QLabel("Phanh Ngày Bot:"), 1, 2)
+        p_grid.addWidget(self.inp_daily_dd, 1, 3)
+
+        p_grid.addWidget(QLabel("Trần Tổng Quỹ:"), 2, 0)
+        p_grid.addWidget(self.inp_prop_firm_total, 2, 1)
+        p_grid.addWidget(QLabel("Phanh Tổng Bot:"), 2, 2)
+        p_grid.addWidget(self.inp_total_dd, 2, 3)
+
+        p_grid.addWidget(QLabel("Target Pass:"), 3, 0)
+        p_grid.addWidget(self.inp_prop_target, 3, 1)
+        p_grid.addWidget(QLabel("Tổng Risk Mở:"), 3, 2)
+        p_grid.addWidget(self.inp_prop_max_open_risk, 3, 3)
+
+        p_grid.addWidget(QLabel("Trần Lãi Ngày:"), 4, 0)
+        p_grid.addWidget(self.inp_prop_consistency, 4, 1)
+        p_grid.addWidget(QLabel("Khóa Tin Đỏ ±:"), 4, 2)
+        p_grid.addWidget(self.inp_news_mins, 4, 3)
+
+        p_grid.addWidget(QLabel("Giữ Tối Thiểu:"), 5, 0)
+        p_grid.addWidget(self.inp_prop_min_hold, 5, 1)
+
+        self.chk_prop_lock_target = QCheckBox("🏆 Tự đóng & khóa khi đạt Target")
+        self.chk_prop_lock_target.stateChanged.connect(self._on_manual_prop_field_tweaked)
+        p_grid.addWidget(self.chk_prop_lock_target, 5, 2, 1, 2)
+        p_vbox.addLayout(p_grid)
+
+        self.chk_prop_no_weekend = QCheckBox("🕒 Đóng lệnh tối Thứ 6 (Không giữ qua Cuối Tuần)")
+        self.chk_prop_no_weekend.setMinimumWidth(0)
+        self.chk_prop_no_weekend.stateChanged.connect(self._on_manual_prop_field_tweaked)
+        p_vbox.addWidget(self.chk_prop_no_weekend)
+
+        right_vbox.addWidget(prop_box)
+
+        # 2. Hộp CẤU HÌNH QUẢN LÝ VỐN, MỨC KHÓA BE / TRAILING GỒNG TP & TÀI KHOẢN MT5
+        cfg_box = QGroupBox("⚙️ QUẢN LÝ VỐN, BE / TRAILING & TÀI KHOẢN MT5")
         c_vbox = QVBoxLayout(cfg_box)
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(7)
 
         self.inp_symbols = QLineEdit()
         self.inp_init_cap = QDoubleSpinBox()
@@ -821,17 +1411,14 @@ class MT5AutoTraderWindow(QMainWindow):
         self.inp_init_cap.setDecimals(2)
 
         self.inp_risk_pct = QDoubleSpinBox()
-        self.inp_risk_pct.setRange(0.2, 15.0)
-        self.inp_risk_pct.setSingleStep(0.25)
+        self.inp_risk_pct.setRange(0.1, 15.0)
+        self.inp_risk_pct.setDecimals(2)
+        self.inp_risk_pct.setSingleStep(0.1)
         self.inp_risk_pct.setSuffix(" %")
 
         self.inp_rr_ratio = QDoubleSpinBox()
         self.inp_rr_ratio.setRange(1.0, 10.0)
         self.inp_rr_ratio.setSingleStep(0.1)
-
-        self.inp_daily_dd = QDoubleSpinBox()
-        self.inp_daily_dd.setRange(1.0, 50.0)
-        self.inp_daily_dd.setSuffix(" %")
 
         self.inp_max_trades = QSpinBox()
         self.inp_max_trades.setRange(1, 10)
@@ -845,10 +1432,31 @@ class MT5AutoTraderWindow(QMainWindow):
         self.inp_max_spread.setSingleStep(0.2)
         self.inp_max_spread.setSuffix(" pips")
 
-        self.chk_breakeven = QCheckBox("Tự động dời SL Hòa Vốn (+2 pips) sớm ngay khi đạt +0.95R")
-        self.chk_trailing = QCheckBox("Tự động trượt Trailing Stop gồng lời khi đạt +1.45R")
-        self.chk_session = QCheckBox("Bộ lọc phiên thanh khoản Á - Âu - Mỹ (08:00 sáng - 05:00 sáng VN)")
-        self.chk_news_filter = QCheckBox("📰 Lá chắn Tin Đỏ 3 Tầng (Khóa trước/sau tin 30p & Tự kéo BE trước bão tin)")
+        be_tr_row = QHBoxLayout()
+        self.chk_breakeven = QCheckBox("Khóa BE tại:")
+        self.inp_be_trig_r = QDoubleSpinBox()
+        self.inp_be_trig_r.setRange(0.35, 5.0)
+        self.inp_be_trig_r.setDecimals(2)
+        self.inp_be_trig_r.setSingleStep(0.05)
+        self.inp_be_trig_r.setSuffix(" R")
+        self.inp_be_trig_r.setToolTip("Ngưỡng kéo SL về Hòa Vốn (+0.90R chuẩn Quỹ giữ DD thấp | +1.05R chuẩn Cá Nhân gồng trọn TP)")
+        self.chk_trailing = QCheckBox("Trailing tại:")
+        self.inp_trail_trig_r = QDoubleSpinBox()
+        self.inp_trail_trig_r.setRange(0.60, 8.0)
+        self.inp_trail_trig_r.setDecimals(2)
+        self.inp_trail_trig_r.setSingleStep(0.05)
+        self.inp_trail_trig_r.setSuffix(" R")
+        self.inp_trail_trig_r.setToolTip("Ngưỡng bắt đầu trượt SL gồng lời (+1.35R chuẩn Quỹ | +1.50R–1.60R ưu tiên cán trọn Full TP)")
+        be_tr_row.addWidget(self.chk_breakeven)
+        be_tr_row.addWidget(self.inp_be_trig_r)
+        be_tr_row.addSpacing(6)
+        be_tr_row.addWidget(self.chk_trailing)
+        be_tr_row.addWidget(self.inp_trail_trig_r)
+
+        self.chk_session = QCheckBox("Bộ lọc phiên thanh khoản Á - Âu - Mỹ (08h - 05h VN)")
+        self.chk_session.setMinimumWidth(0)
+        self.chk_news_filter = QCheckBox("📰 Bật Lá chắn Tin Đỏ 3 Tầng (Khóa lệnh & kéo BE trước tin)")
+        self.chk_news_filter.setMinimumWidth(0)
         self.chk_news_filter.setStyleSheet("font-weight: bold; color: #fbbf24;")
 
         self.inp_mt5_login = QLineEdit()
@@ -857,18 +1465,16 @@ class MT5AutoTraderWindow(QMainWindow):
         self.inp_mt5_pass.setEchoMode(QLineEdit.Password)
         self.inp_mt5_pass.setPlaceholderText("Để trống nếu đã đăng nhập trên MT5")
         self.inp_mt5_server = QLineEdit()
-        self.inp_mt5_server.setPlaceholderText("VD: Exness-MT5Trial14")
+        self.inp_mt5_server.setPlaceholderText("VD: FTMO-Server / FivePercentOnline-Real / Exness-MT5Real")
 
         form.addRow("Danh mục cặp tiền:", self.inp_symbols)
-        form.addRow("Vốn gốc ban đầu ($):", self.inp_init_cap)
-        form.addRow("Rủi ro Lãi Kép / lệnh (%):", self.inp_risk_pct)
-        form.addRow("Tỷ lệ Risk : Reward (1:R):", self.inp_rr_ratio)
-        form.addRow("Khóa bảo vệ lỗ ngày tối đa (%):", self.inp_daily_dd)
-        form.addRow("Số lệnh mở tối đa cùng lúc:", self.inp_max_trades)
+        form.addRow("Vốn hiện tại ($):", self.inp_init_cap)
+        form.addRow("Rủi ro / lệnh (%):", self.inp_risk_pct)
+        form.addRow("Tỷ lệ Risk:Reward (1:R):", self.inp_rr_ratio)
+        form.addRow("Số lệnh mở tối đa:", self.inp_max_trades)
         form.addRow("Điểm Hội Tụ tối thiểu:", self.inp_min_score)
         form.addRow("Giới hạn Spread tối đa:", self.inp_max_spread)
-        form.addRow(self.chk_breakeven)
-        form.addRow(self.chk_trailing)
+        form.addRow("Quản lý BE & Trailing:", be_tr_row)
         form.addRow(self.chk_session)
         form.addRow(self.chk_news_filter)
         form.addRow("MT5 Login (Tùy chọn):", self.inp_mt5_login)
@@ -877,26 +1483,28 @@ class MT5AutoTraderWindow(QMainWindow):
 
         c_vbox.addLayout(form)
 
-        btn_save = QPushButton("💾 LƯU CẤU HÌNH & CẬP NHẬT LÃI KÉP")
-        btn_save.setStyleSheet("background-color: #2563eb; padding: 10px; font-size: 13px;")
+        btn_save = QPushButton("💾 LƯU CẤU HÌNH, ÁP DỤNG LUẬT QUỸ & CẬP NHẬT BACKTEST / LIVE")
+        btn_save.setStyleSheet("background-color: #2563eb; padding: 10px; font-size: 12.5px; font-weight: bold;")
         btn_save.clicked.connect(self.save_ui_to_config)
         c_vbox.addWidget(btn_save)
-        c_vbox.addStretch()
 
-        layout.addWidget(cfg_box, 4)
+        right_vbox.addWidget(cfg_box)
+        right_vbox.addStretch()
+        right_scroll.setWidget(right_container)
+        layout.addWidget(right_scroll, 5)
 
-        self.tabs.addTab(tab, "🧠 3. Bộ Não AI & Cấu Hình Gọn")
+        self.tabs.addTab(tab, "🧠 3. Trung Tâm AI 18D & Cấu Hình Quỹ / Sàn")
 
     # -------------------------------------------------------------------------
     # CÁC HÀM TIỆN ÍCH & ĐỒNG BỘ ZERO-JUMP UI (KHÔNG NHẢY VIEW)
     # -------------------------------------------------------------------------
     def _sync_auto_trade_button_ui(self):
         if self.auto_trading_enabled:
-            self.btn_auto.setText("⏸️ ĐANG CHẠY AUTO LÃI KÉP (Bấm để dừng)")
-            self.btn_auto.setStyleSheet("background-color: #d97706; padding: 6px 14px;")
+            self.btn_auto.setText("⏸️ AUTO ĐANG CHẠY (Dừng)")
+            self.btn_auto.setStyleSheet("background-color: #d97706; padding: 5px 10px;")
         else:
-            self.btn_auto.setText("▶️ BẬT AUTO TRADE (LÃI KÉP)")
-            self.btn_auto.setStyleSheet("background-color: #0d9488; padding: 6px 14px;")
+            self.btn_auto.setText("▶️ BẬT AUTO TRADE")
+            self.btn_auto.setStyleSheet("background-color: #0d9488; padding: 5px 10px;")
 
     def _get_effective_min_score(self) -> int:
         sens = str(getattr(self.config, "sensitivity_mode", "BALANCED_SNIPER")).upper()
@@ -905,6 +1513,23 @@ class MT5AutoTraderWindow(QMainWindow):
         if sens == "BALANCED_SNIPER":
             return max(72, int(self.config.min_confluence_score) - 2)
         return int(self.config.min_confluence_score)
+
+    def _apply_timeframe_sync(self, tf_code: str, save_cfg: bool = True):
+        """Đồng bộ Khung Nến đã chọn (bởi AI hoặc người dùng) sang cả Tab Backtest lẫn Tab Chạy Live MT5."""
+        tf_u = str(tf_code or "AUTO").upper().strip()
+        if tf_u not in BACKTEST_TIMEFRAMES:
+            tf_u = "AUTO"
+        self.current_backtest_tf = tf_u
+        self.config.backtest_tf_mode = tf_u
+        if tf_u in ("M1", "M5", "M15", "H1"):
+            self.config.entry_timeframe = tf_u
+            self.config.trend_timeframe = "M15" if tf_u == "M1" else ("H4" if tf_u == "H1" else "H1")
+        if hasattr(self, "cb_bt_tf"):
+            self._set_combo_by_data(self.cb_bt_tf, tf_u)
+        if hasattr(self, "cb_live_tf"):
+            self._set_combo_by_data(self.cb_live_tf, tf_u)
+        if save_cfg:
+            self.config.save()
 
     def on_live_method_combo_changed(self):
         if not hasattr(self, "cb_live_method"):
@@ -920,6 +1545,18 @@ class MT5AutoTraderWindow(QMainWindow):
         m_label = STRATEGY_METHODS.get(m_key, m_key)
         self.append_log(f"🎯 [CHẠY LIVE] Đã chuyển Phương Pháp Giao Dịch Trực Tiếp sang: {m_label}")
         self.on_timer_tick()
+
+    def on_live_tf_combo_changed(self):
+        if not hasattr(self, "cb_live_tf"):
+            return
+        tf_code = str(self.cb_live_tf.currentData() or "AUTO").upper()
+        if tf_code == self.current_backtest_tf:
+            return
+        self._apply_timeframe_sync(tf_code, save_cfg=True)
+        self._update_strategy_badge()
+        self.append_log(f"⏱️ [CHẠY LIVE] Đã đồng bộ Khung Nến vào lệnh sang: {tf_code}")
+        self.on_timer_tick()
+        self._schedule_incremental_single_backtest()
 
     def on_click_sync_live_candles_only(self):
         if self.engine.connected:
@@ -1086,44 +1723,186 @@ class MT5AutoTraderWindow(QMainWindow):
         self._schedule_incremental_single_backtest()
 
     def _load_config_to_ui(self):
-        self.inp_symbols.setText(", ".join(self.config.symbols))
-        self._sync_symbol_checkboxes_from_config()
+        self._loading_ui_guard = True
+        try:
+            self.inp_symbols.setText(", ".join(self.config.symbols))
+            self._sync_symbol_checkboxes_from_config()
 
-        for spin, val in (
-            (self.inp_init_cap, self.config.initial_capital),
-            (self.inp_bt_cap, self.config.initial_capital),
-            (self.inp_risk_pct, self.config.risk_per_trade_pct),
-            (self.inp_bt_risk, self.config.risk_per_trade_pct),
-            (self.inp_rr_ratio, self.config.rr_ratio),
-            (self.inp_bt_rr, self.config.rr_ratio),
-            (self.inp_min_score, self.config.min_confluence_score),
-            (self.inp_bt_min_score, self.config.min_confluence_score),
-        ):
-            spin.blockSignals(True)
-            spin.setValue(val)
-            spin.blockSignals(False)
+            for spin, val in (
+                (self.inp_init_cap, self.config.initial_capital),
+                (self.inp_bt_cap, self.config.initial_capital),
+                (self.inp_risk_pct, self.config.risk_per_trade_pct),
+                (self.inp_bt_risk, self.config.risk_per_trade_pct),
+                (self.inp_rr_ratio, self.config.rr_ratio),
+                (self.inp_bt_rr, self.config.rr_ratio),
+                (self.inp_min_score, self.config.min_confluence_score),
+                (self.inp_bt_min_score, self.config.min_confluence_score),
+                (self.inp_daily_dd, self.config.max_daily_dd_pct),
+                (self.inp_total_dd, self.config.max_total_dd_pct),
+                (self.inp_prop_base_cap, getattr(self.config, "prop_base_capital", self.config.initial_capital) or self.config.initial_capital),
+                (self.inp_prop_firm_daily, getattr(self.config, "prop_firm_daily_limit_pct", 5.0)),
+                (self.inp_prop_firm_total, getattr(self.config, "prop_firm_total_limit_pct", 10.0)),
+                (self.inp_prop_target, getattr(self.config, "prop_profit_target_pct", 8.0)),
+                (self.inp_prop_max_open_risk, getattr(self.config, "prop_max_open_risk_pct", 1.5)),
+                (self.inp_prop_consistency, getattr(self.config, "prop_consistency_max_day_pct", 0.0)),
+                (self.inp_news_mins, int(getattr(self.config, "news_pause_before_mins", 25))),
+                (self.inp_prop_min_hold, int(getattr(self.config, "prop_min_hold_sec", 0))),
+                (self.inp_be_trig_r, float(getattr(self.config, "breakeven_trigger_r", 1.00))),
+                (self.inp_trail_trig_r, float(getattr(self.config, "trailing_trigger_r", 1.45))),
+            ):
+                spin.blockSignals(True)
+                spin.setValue(val)
+                spin.blockSignals(False)
 
-        self.inp_daily_dd.setValue(self.config.max_daily_dd_pct)
-        self.inp_max_trades.setValue(self.config.max_open_trades)
-        self.inp_max_spread.setValue(self.config.max_spread_pips)
-        self.chk_breakeven.setChecked(self.config.use_breakeven)
-        self.chk_trailing.setChecked(self.config.use_trailing_stop)
-        self.chk_session.setChecked(self.config.use_session_filter)
-        self.chk_news_filter.setChecked(getattr(self.config, "use_news_filter", True))
-        self.inp_mt5_login.setText(str(self.config.mt5_login) if self.config.mt5_login > 0 else "")
-        self.inp_mt5_pass.setText(self.config.mt5_password)
-        self.inp_mt5_server.setText(self.config.mt5_server)
+            self.inp_max_trades.setValue(self.config.max_open_trades)
+            self.inp_max_spread.setValue(self.config.max_spread_pips)
 
-        self._set_combo_by_data(self.cb_bt_method, self.config.strategy_method)
-        if hasattr(self, "cb_live_method"):
-            self._set_combo_by_data(self.cb_live_method, self.config.strategy_method)
-        self._set_combo_by_data(self.cb_bt_tf, self.current_backtest_tf)
-        self._set_combo_by_data(self.cb_bt_horizon, self.current_backtest_days)
-        if hasattr(self, "cb_sensitivity"):
-            self._set_combo_by_data(
-                self.cb_sensitivity, getattr(self.config, "sensitivity_mode", "BALANCED_SNIPER")
-            )
+            for chk_w, chk_v in (
+                (self.chk_breakeven, self.config.use_breakeven),
+                (self.chk_trailing, self.config.use_trailing_stop),
+                (self.chk_session, self.config.use_session_filter),
+                (self.chk_news_filter, getattr(self.config, "use_news_filter", True)),
+                (self.chk_is_prop_firm, getattr(self.config, "is_prop_firm_account", False)),
+                (self.chk_prop_lock_target, getattr(self.config, "prop_lock_on_target", True)),
+                (self.chk_prop_no_weekend, getattr(self.config, "prop_no_weekend_hold", False)),
+            ):
+                chk_w.blockSignals(True)
+                chk_w.setChecked(bool(chk_v))
+                chk_w.blockSignals(False)
+
+            self.inp_mt5_login.setText(str(self.config.mt5_login) if self.config.mt5_login > 0 else "")
+            self.inp_mt5_pass.setText(self.config.mt5_password)
+            self.inp_mt5_server.setText(self.config.mt5_server)
+
+            self._set_combo_by_data(self.cb_prop_profile, getattr(self.config, "prop_firm_profile", "AUTO_DETECT"))
+            self._set_combo_by_data(self.cb_prop_dd_type, getattr(self.config, "prop_dd_type", "STATIC"))
+            self._set_combo_by_data(self.cb_bt_method, self.config.strategy_method)
+            if hasattr(self, "cb_live_method"):
+                self._set_combo_by_data(self.cb_live_method, self.config.strategy_method)
+            self._set_combo_by_data(self.cb_bt_tf, self.current_backtest_tf)
+            if hasattr(self, "cb_live_tf"):
+                self._set_combo_by_data(self.cb_live_tf, self.current_backtest_tf)
+            self._set_combo_by_data(self.cb_bt_horizon, self.current_backtest_days)
+            if hasattr(self, "cb_sensitivity"):
+                self._set_combo_by_data(
+                    self.cb_sensitivity, getattr(self.config, "sensitivity_mode", "BALANCED_SNIPER")
+                )
+        finally:
+            self._loading_ui_guard = False
         self._update_strategy_badge()
+        self._refresh_live_prop_guard_banner()
+
+    def _on_manual_prop_field_tweaked(self, *_args):
+        """Khi người dùng chủ động sửa tay 1 thông số Luật Quỹ, tự chuyển chế độ sang PROP_CUSTOM để giữ nguyên cấu hình riêng."""
+        if getattr(self, "_loading_ui_guard", False):
+            return
+        if hasattr(self, "cb_prop_profile") and self.cb_prop_profile.currentData() != "PROP_CUSTOM":
+            self._set_combo_by_data(self.cb_prop_profile, "PROP_CUSTOM")
+
+    def on_prop_profile_combo_changed(self):
+        if getattr(self, "_loading_ui_guard", False):
+            return
+        p_key = str(self.cb_prop_profile.currentData() or "AUTO_DETECT")
+        self.config.prop_firm_profile = p_key
+        if p_key == "PROP_CUSTOM":
+            return
+        if p_key == "AUTO_DETECT" and hasattr(self, "engine") and self.engine.connected:
+            det = self.engine.detect_and_apply_mt5_institution(force_reapply=True)
+            self.current_backtest_tf = str(self.config.backtest_tf_mode)
+            self._load_config_to_ui()
+            self.append_log(f"🤖 Đã tự động nhận diện từ MT5 & áp dụng bộ luật: {det.get('display_title', '')}")
+        else:
+            res_p = self.config.apply_prop_firm_profile(p_key, live_balance=self.config.initial_capital)
+            self.config.prop_firm_profile = p_key
+            self.current_backtest_tf = str(self.config.backtest_tf_mode)
+            self.config.save()
+            self._load_config_to_ui()
+            self.append_log(
+                f"🏛️ Đã áp dụng hồ sơ [{PROP_FIRM_PROFILES.get(p_key, {}).get('short_name', p_key)}]: "
+                f"Phanh Lỗ Ngày {self.config.max_daily_dd_pct}% | Phanh Tổng {self.config.max_total_dd_pct}% | "
+                f"Risk {self.config.risk_per_trade_pct}% | BE +{self.config.breakeven_trigger_r}R | Trail +{self.config.trailing_trigger_r}R"
+            )
+        self.on_timer_tick()
+        self._schedule_incremental_single_backtest(force_run=True, custom_reason=f"Áp dụng hồ sơ {p_key}")
+
+    def on_redetect_mt5_prop_clicked(self):
+        self.config.prop_firm_profile = "AUTO_DETECT"
+        self._set_combo_by_data(self.cb_prop_profile, "AUTO_DETECT")
+        if self.engine.connected:
+            det = self.engine.detect_and_apply_mt5_institution(force_reapply=True)
+            self.current_backtest_tf = str(self.config.backtest_tf_mode)
+            self._load_config_to_ui()
+            self.on_timer_tick()
+            self._schedule_incremental_single_backtest(force_run=True, custom_reason=f"Nhận diện MT5: {det['short_name']}")
+            QMessageBox.information(
+                self,
+                "Đã Tự Động Nhận Diện MT5",
+                f"✅ Đã nhận diện thành công: {det['display_title']}\n"
+                f"• Phân loại: {'🏛️ TÀI KHOẢN TRADE QUỸ (PROP FIRM)' if det['is_prop_firm'] else '🟢 SÀN CÁ NHÂN (LÃI KÉP TỰ DO)'}\n"
+                f"• Phanh Lỗ Ngày Bot: {self.config.max_daily_dd_pct:.1f}% | Phanh Tổng Bot: {self.config.max_total_dd_pct:.1f}%\n"
+                f"• Rủi ro/lệnh: {self.config.risk_per_trade_pct:.2f}% | Khóa Tin Đỏ: ±{self.config.news_pause_before_mins} phút",
+            )
+        else:
+            ok, _ = self.engine.connect(silent_fail=True)
+            if ok:
+                self.on_redetect_mt5_prop_clicked()
+                return
+            srv_hint = self.inp_mt5_server.text().strip() or self.config.mt5_server
+            det = detect_broker_or_prop_firm(server=srv_hint)
+            self.config.apply_prop_firm_profile(det["profile_key"], live_balance=self.config.initial_capital, detected_title=det["display_title"])
+            self.config.prop_firm_profile = "AUTO_DETECT"
+            self.config.save()
+            self._load_config_to_ui()
+            QMessageBox.information(
+                self,
+                "Chưa Mở MT5 — Nhận Diện Theo Server Cấu Hình",
+                f"Hiện chưa thấy MT5 mở trên máy.\nĐã nhận diện tạm theo tên Server ({srv_hint or 'Mặc định'}): {det['display_title']}.\n"
+                "Ngay khi bạn mở MT5 (FTMO, The5ers, FundedNext, Exness, IC Markets...), tool sẽ tự động bắt sóng & áp luật chuẩn 100%!",
+            )
+
+    def _refresh_live_prop_guard_banner(self, summary: dict = None):
+        det_name = str(getattr(self.config, "detected_broker_name", "Chưa kết nối MT5") or "Chưa kết nối MT5")
+        is_prop = bool(getattr(self.config, "is_prop_firm_account", False))
+        mode_tag = "🏛️ TRADE QUỸ PROP FIRM" if is_prop else "🟢 TÀI KHOẢN SÀN CÁ NHÂN"
+        if hasattr(self, "lbl_detected_broker"):
+            self.lbl_detected_broker.setText(f"🔍 MT5: {det_name}  •  [{mode_tag}]")
+
+        if not hasattr(self, "lbl_live_prop_guard"):
+            return
+
+        if is_prop:
+            pkg = float(getattr(self.config, "prop_base_capital", 0.0) or self.config.initial_capital)
+            d_cur = float(summary.get("daily_dd_pct", 0.0)) if summary else 0.0
+            t_cur = float(summary.get("overall_dd_pct", 0.0)) if summary else 0.0
+            p_cur = float(summary.get("target_progress_pct", 0.0)) if summary else 0.0
+            tgt_txt = (
+                f"  |  🎯 Tiến Độ Pass Quỹ: {p_cur:+.2f}% / +{self.config.prop_profit_target_pct:.1f}%"
+                if self.config.prop_profit_target_pct > 0
+                else "  |  🏆 Tài khoản Live Funded (Không trần Target)"
+            )
+            wk_txt = " • Đóng T6" if self.config.prop_no_weekend_hold else ""
+            hold_txt = f" • Giữ ≥{self.config.prop_min_hold_sec}s" if self.config.prop_min_hold_sec > 0 else ""
+            self.lbl_live_prop_guard.setStyleSheet(
+                "background-color: #082032; color: #fde047; border: 1.5px solid #0ea5e9; "
+                "border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: bold;"
+            )
+            self.lbl_live_prop_guard.setText(
+                f"🏛️🛡️ BẢO VỆ TRADE QUỸ [{det_name} • Gói ${pkg:,.0f} • {self.config.prop_dd_type} DD]:  "
+                f"Lỗ Ngày: {d_cur:.2f}% / Phanh {self.config.max_daily_dd_pct:.1f}% (Quỹ {self.config.prop_firm_daily_limit_pct:.1f}%)  |  "
+                f"Lỗ Tổng: {t_cur:.2f}% / Phanh {self.config.max_total_dd_pct:.1f}% (Quỹ {self.config.prop_firm_total_limit_pct:.1f}%)"
+                f"{tgt_txt}  |  📰 Tin Đỏ ±{self.config.news_pause_before_mins}p{wk_txt}{hold_txt}"
+            )
+        else:
+            d_cur = float(summary.get("daily_dd_pct", 0.0)) if summary else 0.0
+            self.lbl_live_prop_guard.setStyleSheet(
+                "background-color: #071f18; color: #86efac; border: 1px solid #10b981; "
+                "border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: bold;"
+            )
+            self.lbl_live_prop_guard.setText(
+                f"🟢 CHẾ ĐỘ SÀN CÁ NHÂN [{det_name}]: Lãi Kép Tự Do & Ưu Tiên Gồng Trọn TP "
+                f"(BE +{self.config.breakeven_trigger_r:.2f}R • Trailing +{self.config.trailing_trigger_r:.2f}R)  |  "
+                f"Cầu chì lỗ ngày: {d_cur:.2f}% / {self.config.max_daily_dd_pct:.1f}%  |  Bấm [🏛️ Trade Quỹ / Luật Sàn] trên cùng nếu muốn chuyển sang Luật Quỹ"
+            )
 
     def _update_strategy_badge(self):
         method_short = STRATEGY_METHODS.get(self.config.strategy_method, self.config.strategy_method).split("(")[0].strip()
@@ -1134,9 +1913,18 @@ class MT5AutoTraderWindow(QMainWindow):
             if hasattr(self, "engine") and hasattr(self.engine, "news_guard")
             else "📰 Lịch Tin Tức: Đã bật bảo vệ 3 tầng"
         )
+        tf_badge = (
+            f"AUTO (Live {self.config.entry_timeframe})"
+            if str(self.current_backtest_tf).upper() == "AUTO"
+            else f"{self.current_backtest_tf} (Live)"
+        )
+        inst_badge = (
+            f"🏛️ Quỹ: {self.config.detected_broker_name}"
+            if getattr(self.config, "is_prop_firm_account", False)
+            else f"💰 Vốn Real: ${self.config.initial_capital:,.0f} ({self.config.detected_broker_name})"
+        )
         self.lbl_strategy_badge.setText(
-            f"💰 Vốn Real: ${self.config.initial_capital:,.0f} ({self.config.account_mode})  |  "
-            f"🎯 {method_short}  |  ⏱️ Khung: {self.current_backtest_tf}  |  🧠 AI Gen #{gen}"
+            f"{inst_badge}  |  🎯 {method_short}  |  ⏱️ Khung: {tf_badge}  |  🧠 AI Gen #{gen}"
         )
         if hasattr(self, "lbl_real_prescription"):
             self.lbl_real_prescription.setText(
@@ -1157,7 +1945,9 @@ class MT5AutoTraderWindow(QMainWindow):
             "min_confluence_score": int(self.config.min_confluence_score),
             "atr_sl_multiplier": round(float(self.config.atr_sl_multiplier), 2),
             "use_breakeven": bool(self.config.use_breakeven),
+            "breakeven_trigger_r": round(float(self.config.breakeven_trigger_r), 2),
             "use_trailing_stop": bool(self.config.use_trailing_stop),
+            "trailing_trigger_r": round(float(self.config.trailing_trigger_r), 2),
             "max_open_trades": int(self.config.max_open_trades),
             "use_ai": bool(use_ai),
         }
@@ -1171,12 +1961,14 @@ class MT5AutoTraderWindow(QMainWindow):
             "tf_mode": ("Khung nến", lambda v: str(v)),
             "strategy_method": ("Phương pháp", lambda v: STRATEGY_METHODS.get(v, v).split("(")[0].strip()),
             "initial_capital": ("Vốn", lambda v: f"${v:,.0f}"),
-            "risk_pct": ("Rủi ro/lệnh", lambda v: f"{v:.1f}%"),
+            "risk_pct": ("Rủi ro/lệnh", lambda v: f"{v:.2f}%"),
             "rr_ratio": ("Tỷ lệ R:R", lambda v: f"1:{v:.1f}"),
             "min_confluence_score": ("Điểm lọc", lambda v: f"{v}đ"),
             "atr_sl_multiplier": ("Hệ số SL ATR", lambda v: f"{v:.2f}x"),
             "use_breakeven": ("Khóa BE", lambda v: "Bật" if v else "Tắt"),
+            "breakeven_trigger_r": ("Mốc BE", lambda v: f"+{v:.2f}R"),
             "use_trailing_stop": ("Trailing", lambda v: "Bật" if v else "Tắt"),
+            "trailing_trigger_r": ("Mốc Trailing", lambda v: f"+{v:.2f}R"),
             "max_open_trades": ("Số lệnh tối đa", lambda v: str(v)),
             "use_ai": ("Lọc AI", lambda v: "Bật" if v else "Tắt"),
         }
@@ -1277,8 +2069,9 @@ class MT5AutoTraderWindow(QMainWindow):
                 "use_trailing_stop": bool(self.config.use_trailing_stop),
                 "trailing_trigger_r": float(self.config.trailing_trigger_r),
                 "max_open_trades": int(self.config.max_open_trades),
-                "evolve_ai_on_best": bool(auto_apply_best),
+                "evolve_ai_on_best": False,
                 "tf_mode": str(self.current_backtest_tf),
+                "auto_optimize_timeframes": True,
             }
         else:
             kwargs = {
@@ -1313,22 +2106,31 @@ class MT5AutoTraderWindow(QMainWindow):
         self.append_log(f"⚠️ Lỗi trong quá trình Backtest: {err_msg}")
 
     def _on_bt_worker_finished(self, mode: str, payload: object, days: int, method_key: str, change_desc: str):
+        saved_split = self.bt_splitter.sizes() if hasattr(self, "bt_splitter") else None
+        rk_v_scroll = self.tbl_strategy_ranking.verticalScrollBar().value()
+        rk_h_scroll = self.tbl_strategy_ranking.horizontalScrollBar().value()
+
         self._set_bt_buttons_enabled(True)
         self.pb_backtest.setValue(100)
 
         if isinstance(payload, dict) and "error" not in payload:
             if mode == "SINGLE":
                 res = payload
+                eff_res_tf = str(res.get("tf_mode", "M15")).upper()
+                combo_key = f"{method_key}@{eff_res_tf}"
+                self.tournament_cache[combo_key] = res
                 self.tournament_cache[method_key] = res
+                self.tbl_strategy_ranking.setUpdatesEnabled(False)
                 if self.tbl_strategy_ranking.rowCount() == 0:
                     self.tbl_strategy_ranking.setRowCount(1)
                     self._fill_ranking_row(
                         0,
                         {
                             "rank": 1,
+                            "combo_key": combo_key,
                             "method_key": method_key,
                             "method_name": STRATEGY_METHODS.get(method_key, method_key),
-                            "tf_mode": res.get("tf_mode", "M15"),
+                            "tf_mode": eff_res_tf,
                             "total_trades": res.get("total_trades", 0),
                             "wins": res.get("wins", 0),
                             "losses": res.get("losses", 0),
@@ -1348,7 +2150,7 @@ class MT5AutoTraderWindow(QMainWindow):
                     found = False
                     for r_i in range(self.tbl_strategy_ranking.rowCount()):
                         it0 = self.tbl_strategy_ranking.item(r_i, 0)
-                        if it0 and it0.data(Qt.UserRole) == method_key:
+                        if it0 and it0.data(Qt.UserRole) in (combo_key, method_key):
                             found = True
                             break
                     if found:
@@ -1360,9 +2162,10 @@ class MT5AutoTraderWindow(QMainWindow):
                             row_new,
                             {
                                 "rank": row_new + 1,
+                                "combo_key": combo_key,
                                 "method_key": method_key,
                                 "method_name": STRATEGY_METHODS.get(method_key, method_key),
-                                "tf_mode": res.get("tf_mode", "M15"),
+                                "tf_mode": eff_res_tf,
                                 "total_trades": res.get("total_trades", 0),
                                 "wins": res.get("wins", 0),
                                 "losses": res.get("losses", 0),
@@ -1378,72 +2181,95 @@ class MT5AutoTraderWindow(QMainWindow):
                                 "max_dd_pct": res.get("max_dd_pct", 0.0),
                             },
                         )
+                self.tbl_strategy_ranking.setUpdatesEnabled(True)
+                self.tbl_strategy_ranking.verticalScrollBar().setValue(rk_v_scroll)
+                self.tbl_strategy_ranking.horizontalScrollBar().setValue(rk_h_scroll)
+
                 self._render_backtest_result_dict(res, days=days, random_window=False)
                 self._update_strategy_badge()
+                if not self.engine.connected and not self.last_scan_rows_cache:
+                    self.on_timer_tick()
                 self.lbl_bt_progress.setText(
-                    f"✅ Đã tính xong 1 lần ({change_desc}) ➔ {res['total_trades']} lệnh | WR {res['win_rate']:.1f}% | PF {res['profit_factor']:.2f} | Lãi ${res['net_profit']:+.2f}"
+                    f"✅ Đã tính xong 1 lần ({change_desc}) ➔ [{eff_res_tf}] {res['total_trades']} lệnh | WR {res['win_rate']:.1f}% | PF {res['profit_factor']:.2f} | Lãi ${res['net_profit']:+.2f}"
                 )
 
             elif mode == "TOURNAMENT":
                 comp = payload
                 rankings = comp.get("rankings", [])
+                tested_tfs = comp.get("tested_timeframes", ["M5", "M15", "H1"])
                 self.tournament_cache = comp.get("all_results", {})
                 horizon_txt = self._format_horizon_label(days)
-                v_scroll = self.tbl_strategy_ranking.verticalScrollBar().value()
                 self.tbl_strategy_ranking.setUpdatesEnabled(False)
                 self.rank_group.setTitle(
-                    f"🏆 BẢNG XẾP HẠNG LÃI KÉP TRONG {horizon_txt} — VỐN GỐC ${self.config.initial_capital:,.0f} (Click dòng bất kỳ để xem lệnh)"
+                    f"🏆 BẢNG XẾP HẠNG AI QUÉT ĐA KHUNG ({'/'.join(tested_tfs)} • {horizon_txt} • {len(rankings)} tổ hợp)"
                 )
                 self.tbl_strategy_ranking.setRowCount(len(rankings))
                 for r_idx, r in enumerate(rankings):
                     self._fill_ranking_row(r_idx, r)
-                self.tbl_strategy_ranking.verticalScrollBar().setValue(v_scroll)
                 self.tbl_strategy_ranking.setUpdatesEnabled(True)
+                self.tbl_strategy_ranking.verticalScrollBar().setValue(rk_v_scroll)
+                self.tbl_strategy_ranking.horizontalScrollBar().setValue(rk_h_scroll)
 
                 if getattr(self, "_bt_auto_apply_best", True) and rankings:
                     best_key = comp["best_method"]
                     best_name = comp["best_method_name"]
                     best_res = comp["best_result"]
+                    best_tf = str(comp.get("best_tf") or best_res.get("tf_mode", "M15")).upper()
                     self.config.strategy_method = best_key
                     self.config.backtest_days = days
-                    self.config.save()
+                    self._apply_timeframe_sync(best_tf, save_cfg=True)
                     self._set_combo_by_data(self.cb_bt_method, best_key)
                     if hasattr(self, "cb_live_method"):
                         self._set_combo_by_data(self.cb_live_method, best_key)
                     self._last_bt_params = self._capture_bt_params()
                     self.tbl_strategy_ranking.selectRow(0)
+                    self.tbl_strategy_ranking.verticalScrollBar().setValue(0)
+                    self.tbl_strategy_ranking.horizontalScrollBar().setValue(rk_h_scroll)
                     self._render_backtest_result_dict(best_res, days=days, random_window=False)
                     self._update_strategy_badge()
+                    self.on_timer_tick()
                     self.append_log(
-                        f"👑 [AI TỔNG HỢP {horizon_txt} | Gen#{best_res.get('ai_generation', 1)}] "
-                        f"Phương án tối ưu nhất: {best_name} | {best_res.get('total_trades', 0)} lệnh | "
-                        f"Số dư Lãi Kép: ${best_res.get('final_balance', 0):,.2f} ({best_res.get('roi_pct', 0):+.1f}%)"
+                        f"🤖 [AI ĐÃ TỰ CHỌN PHƯƠNG PHÁP & KHUNG NẾN TỐI ƯU • {horizon_txt}] "
+                        f"Quán Quân #1/{len(rankings)}: Khung {best_tf} • {best_name.split('(')[0].strip()} | "
+                        f"{best_res.get('total_trades', 0)} lệnh | WR {best_res.get('win_rate', 0):.1f}% | "
+                        f"PF {best_res.get('profit_factor', 0):.2f} | MaxDD {best_res.get('max_dd_pct', 0):.1f}% | "
+                        f"Số dư Lãi Kép: ${best_res.get('final_balance', 0):,.2f} ({best_res.get('roi_pct', 0):+.1f}%) — Đã đồng bộ sang Live MT5!"
                     )
                 elif rankings:
-                    cur_res = self.tournament_cache.get(self.config.strategy_method, comp.get("best_result", {}))
+                    cur_combo = f"{self.config.strategy_method}@{self.current_backtest_tf}"
+                    cur_res = (
+                        self.tournament_cache.get(cur_combo)
+                        or self.tournament_cache.get(self.config.strategy_method)
+                        or comp.get("best_result", {})
+                    )
                     if cur_res:
                         self._render_backtest_result_dict(cur_res, days=days, random_window=False)
                         self._update_strategy_badge()
-                self.lbl_bt_progress.setText(f"✅ Hoàn tất Đua Top 12 Chiến Thuật ({horizon_txt}) — Đã xuất Phương Án Gợi Ý bên dưới!")
+                win_tf_lbl = comp.get("best_tf", "M15")
+                win_m_lbl = str(comp.get("best_method_name", "")).split("(")[0].strip()
+                self.lbl_bt_progress.setText(
+                    f"✅ AI đã quét xong {len(rankings)} tổ hợp ({'/'.join(tested_tfs)}) ➔ Đã tự động chọn & đồng bộ Live: Khung {win_tf_lbl} • {win_m_lbl}!"
+                )
 
             elif mode == "MULTI_HORIZON":
                 comp = payload
                 rankings = comp.get("rankings", [])
                 self.tournament_cache = comp.get("all_results", {})
                 strat_label = STRATEGY_METHODS.get(method_key, method_key).split("(")[0].strip()
-                v_scroll = self.tbl_strategy_ranking.verticalScrollBar().value()
                 self.tbl_strategy_ranking.setUpdatesEnabled(False)
                 self.rank_group.setTitle(
-                    f"📚 BẢNG KẾT QUẢ HỌC SÂU ĐA CHU KỲ (1 TUẦN ➔ 10 NĂM) — {strat_label} (Click dòng bất kỳ để xem chi tiết lệnh)"
+                    f"📚 BẢNG HỌC SÂU ĐA CHU KỲ (1 TUẦN ➔ 10 NĂM • {strat_label})"
                 )
                 self.tbl_strategy_ranking.setRowCount(len(rankings))
                 for r_idx, r in enumerate(rankings):
                     self._fill_ranking_row(r_idx, r)
-                self.tbl_strategy_ranking.verticalScrollBar().setValue(v_scroll)
                 self.tbl_strategy_ranking.setUpdatesEnabled(True)
+                self.tbl_strategy_ranking.verticalScrollBar().setValue(rk_v_scroll)
+                self.tbl_strategy_ranking.horizontalScrollBar().setValue(rk_h_scroll)
                 best_res = comp.get("best_result")
                 if best_res:
                     self.tbl_strategy_ranking.selectRow(7 if len(rankings) > 7 else 0)
+                    self.tbl_strategy_ranking.horizontalScrollBar().setValue(rk_h_scroll)
                     self._render_backtest_result_dict(best_res, days=best_res.get("days", 365), random_window=False)
                     self._update_strategy_badge()
                     self.append_log(
@@ -1451,6 +2277,9 @@ class MT5AutoTraderWindow(QMainWindow):
                         f"Đã huấn luyện & nâng cấp {strat_label}!"
                     )
                 self.lbl_bt_progress.setText("✅ Hoàn tất Huấn Luyện AI Đa Chu Kỳ (1 Tuần ➔ 10 Năm)!")
+
+        if saved_split and sum(saved_split) > 0:
+            self.bt_splitter.setSizes(saved_split)
 
         # Nếu có 1 thay đổi mới được người dùng chỉnh trong lúc luồng trước đang chạy -> Chạy đúng 1 lần bản mới nhất
         if self._pending_bt_request is not None:
@@ -1502,13 +2331,12 @@ class MT5AutoTraderWindow(QMainWindow):
         self._schedule_incremental_single_backtest()
 
     def on_bt_tf_combo_changed(self):
-        tf_code = str(self.cb_bt_tf.currentData() or "AUTO")
+        tf_code = str(self.cb_bt_tf.currentData() or "AUTO").upper()
         if tf_code == self.current_backtest_tf:
             return
-        self.current_backtest_tf = tf_code
-        self.config.backtest_tf_mode = tf_code
-        self.config.save()
+        self._apply_timeframe_sync(tf_code, save_cfg=True)
         self._update_strategy_badge()
+        self.on_timer_tick()
         self._schedule_incremental_single_backtest()
 
     def on_bt_horizon_combo_changed(self):
@@ -1525,11 +2353,9 @@ class MT5AutoTraderWindow(QMainWindow):
         days = int(self.cb_bt_horizon.currentData() or self.current_backtest_days)
         tf_code = str(self.cb_bt_tf.currentData() or self.current_backtest_tf)
         self.current_backtest_days = days
-        self.current_backtest_tf = tf_code
         self.config.strategy_method = m_key
         self.config.backtest_days = days
-        self.config.backtest_tf_mode = tf_code
-        self.config.save()
+        self._apply_timeframe_sync(tf_code, save_cfg=True)
         if hasattr(self, "cb_live_method"):
             self._set_combo_by_data(self.cb_live_method, m_key)
         self._schedule_incremental_single_backtest(force_run=True, custom_reason="Chạy lại kiểm định phương pháp đang chọn")
@@ -1543,66 +2369,194 @@ class MT5AutoTraderWindow(QMainWindow):
         self.config.risk_per_trade_pct = float(self.inp_risk_pct.value())
         self.config.rr_ratio = float(self.inp_rr_ratio.value())
         self.config.max_daily_dd_pct = float(self.inp_daily_dd.value())
+        self.config.max_total_dd_pct = float(self.inp_total_dd.value())
+        self.config.max_overall_dd_pct = self.config.max_total_dd_pct
         self.config.max_open_trades = int(self.inp_max_trades.value())
         self.config.min_confluence_score = int(self.inp_min_score.value())
         self.config.max_spread_pips = float(self.inp_max_spread.value())
         self.config.use_breakeven = self.chk_breakeven.isChecked()
+        self.config.breakeven_trigger_r = round(float(self.inp_be_trig_r.value()), 2)
         self.config.use_trailing_stop = self.chk_trailing.isChecked()
+        self.config.trailing_trigger_r = round(float(self.inp_trail_trig_r.value()), 2)
         self.config.use_session_filter = self.chk_session.isChecked()
         self.config.use_news_filter = self.chk_news_filter.isChecked()
+        news_m = int(self.inp_news_mins.value())
+        self.config.news_pause_before_mins = news_m
+        self.config.news_pause_after_mins = news_m
+
+        # Lưu toàn bộ cấu hình Trade Quỹ (Prop Firm) do người dùng chọn hoặc tự cấu hình
+        self.config.prop_firm_profile = str(self.cb_prop_profile.currentData() or "PROP_CUSTOM")
+        self.config.is_prop_firm_account = bool(self.chk_is_prop_firm.isChecked())
+        self.config.prop_base_capital = float(self.inp_prop_base_cap.value())
+        self.config.prop_dd_type = str(self.cb_prop_dd_type.currentData() or "STATIC")
+        self.config.prop_firm_daily_limit_pct = float(self.inp_prop_firm_daily.value())
+        self.config.prop_firm_total_limit_pct = float(self.inp_prop_firm_total.value())
+        self.config.prop_profit_target_pct = float(self.inp_prop_target.value())
+        self.config.prop_lock_on_target = bool(self.chk_prop_lock_target.isChecked())
+        self.config.prop_max_open_risk_pct = float(self.inp_prop_max_open_risk.value())
+        self.config.prop_consistency_max_day_pct = float(self.inp_prop_consistency.value())
+        self.config.prop_min_hold_sec = int(self.inp_prop_min_hold.value())
+        self.config.prop_no_weekend_hold = bool(self.chk_prop_no_weekend.isChecked())
 
         login_txt = self.inp_mt5_login.text().strip()
         self.config.mt5_login = int(login_txt) if login_txt.isdigit() else 0
         self.config.mt5_password = self.inp_mt5_pass.text().strip()
         self.config.mt5_server = self.inp_mt5_server.text().strip()
 
+        self.engine.news_guard.pre_news_minutes = news_m
+        self.engine.news_guard.post_news_minutes = news_m
         self.config.save()
         self._load_config_to_ui()
         if self.engine.connected:
             self.engine._resolve_symbols()
         self.on_timer_tick()
         self._schedule_incremental_single_backtest()
-        self.append_log("💾 Đã lưu cấu hình và chỉ tính lại đúng các chỉ số vừa thay đổi (1 lần duy nhất)!")
+        self.append_log("💾 Đã lưu cấu hình, áp dụng Luật Quỹ / Sàn và đồng bộ tức thì sang Backtest & Live MT5!")
 
     def on_mt5_new_data_event(self):
         self.refresh_ai_brain_ui()
         self._update_strategy_badge()
 
-    def refresh_ai_brain_ui(self):
-        self.engine.ai_engine = AISelfLearningEngine()
-        rules_lines = self.engine.ai_engine.state.get("learned_rules", [])
-        if not rules_lines:
-            rules_lines = self.engine.ai_engine.synthesize_learned_rules()
-        samples = self.engine.ai_engine.state.get("total_samples_learned", 0)
-        gen = self.engine.ai_engine.state.get("generation", 1)
-        if hasattr(self, "lbl_ai_stats"):
-            self.lbl_ai_stats.setText(
-                f"🧠 Thế hệ AI: Gen #{gen}  |  Đã học tích lũy: {samples} mẫu giao dịch thực tế  |  "
-                f"Nguồn: {self.last_data_source} ({datetime.datetime.now().strftime('%H:%M:%S')})"
+    def _update_ai_command_center_widgets(self, veto_cnt: int = 0, saved_r: float = 0.0, override_rules: list = None):
+        ai_eng = self.engine.ai_engine
+        st = ai_eng.state
+        gen = int(st.get("generation", 1))
+        samples = int(st.get("total_samples_learned", 0))
+        lgb_ok = bool(st.get("lgbm_ready", False))
+        pt_ok = bool(st.get("pytorch_ready", False))
+        oos_wr = float(st.get("ensemble_oos_wr", 0.0))
+        live_tickets = len(st.get("learned_mt5_tickets", []) or [])
+        autopsies = ai_eng.get_recent_loss_autopsies(limit=6)
+        total_autopsies = len(st.get("loss_autopsy_journal", []) or [])
+        num_trees = ai_eng.lgb_booster.num_trees() if getattr(ai_eng, "lgb_booster", None) is not None else 0
+
+        if hasattr(self, "lbl_ai_feat_lgbm"):
+            lgb_badge = f"<span style='color:#4ade80;'>🟢 ĐANG BẬT ({num_trees} Cây)</span>" if lgb_ok else "<span style='color:#fbbf24;'>🟡 Chờ huấn luyện</span>"
+            self.lbl_ai_feat_lgbm.setText(
+                f"🌲 <b style='color:#c4b5fd;'>1. LIGHTGBM GBDT ENSEMBLE:</b> {lgb_badge}<br>"
+                "Phân tích phi tuyến 18 đặc trưng nến, chấm xác suất thắng & phát hiện bẫy giả."
             )
-            autopsies = self.engine.ai_engine.get_recent_loss_autopsies(limit=6)
-            autopsy_sec = ""
-            if autopsies:
-                a_blocks = []
-                for au in autopsies:
-                    causes_txt = " ; ".join(au.get("root_causes", [])[:3])
-                    a_blocks.append(
-                        f"• [{au.get('time_str', '')}] #{au.get('ticket')} {au.get('symbol')} {au.get('direction')} "
-                        f"(${float(au.get('pnl', 0.0)):+.2f} | {float(au.get('r_mult', 0.0)):+.2f}R | Đỉnh MFE +{float(au.get('mfe_r', 0.0)):.2f}R | Giữ {au.get('hold_mins', 0)}p)\n"
-                        f"  - Bối cảnh vào: {au.get('entry_summary', '')}\n"
-                        f"  - Nguyên nhân thua: {causes_txt}\n"
-                        f"  - Chiến lược lần sau: {au.get('next_strategy_vn', '')}"
+        if hasattr(self, "lbl_ai_feat_torch"):
+            pt_badge = "<span style='color:#38bdf8;'>🟢 ĐANG BẬT (64 Kênh)</span>" if pt_ok else "<span style='color:#fbbf24;'>🟡 Chờ huấn luyện</span>"
+            oos_txt = f" • Winrate kiểm định độc lập: <b style='color:#fde047;'>{oos_wr:.1f}%</b>" if oos_wr > 0 else ""
+            self.lbl_ai_feat_torch.setText(
+                f"🧬 <b style='color:#7dd3fc;'>2. PYTORCH SELF-ATTENTION 18D:</b> {pt_badge}<br>"
+                f"Mạng Nơ-ron tự chú ý Dual-Head dự báo đồng thời Win% & Kỳ vọng lợi nhuận R{oos_txt}."
+            )
+        if hasattr(self, "lbl_ai_feat_shield"):
+            veto_note = (
+                f"Backtest hiện tại: <b style='color:#fde047;'>Chặn {veto_cnt} bẫy (Cứu +{saved_r}R)</b>"
+                if veto_cnt > 0
+                else "Tự động điều tiết khối lượng an toàn <b style='color:#fde047;'>0.75x ➔ 1.15x</b>"
+            )
+            self.lbl_ai_feat_shield.setText(
+                "🛡️ <b style='color:#fbbf24;'>3. LÁ CHẮN CHẶN BẪY VSA + PA + ICT-B2:</b> <span style='color:#4ade80;'>🟢 BẢO VỆ 3 TẦNG</span><br>"
+                f"Chặn phân kỳ dòng tiền 8 nến, bẫy FOMO RSI/EMA, HRLR & Tin Đỏ • {veto_note}."
+            )
+        if hasattr(self, "lbl_ai_feat_memory"):
+            self.lbl_ai_feat_memory.setText(
+                f"🩺 <b style='color:#6ee7b7;'>4. TỰ HỌC THỰC CHIẾN & GIẢI PHẪU LỆNH THUA:</b> <span style='color:#fde047;'>Gen #{gen}</span><br>"
+                f"Đã học <b>{samples:,}</b> mẫu • Hấp thụ <b>{live_tickets}</b> lệnh MT5 Live • <b>{total_autopsies}</b> ca giải phẫu tự sửa sai."
+            )
+
+        if hasattr(self, "lbl_ai_feature_bars"):
+            feat_vn_map = {
+                "Pattern_Archetype": "Họ Mô Hình Nến",
+                "VSA_Bar_MoneyFlow": "Dòng Tiền VSA Nến",
+                "VSA_8Bar_MoneyFlow": "Dòng Tiền VSA 8 Nến",
+                "Candle_Body_Ratio": "Lực Thân Nến",
+                "Opp_Wick_Ratio": "Râu Nến Ngược",
+                "DirRSI_Quality": "Vùng RSI Thuận Chiều",
+                "DirRSI_Raw": "Xung Lực RSI",
+                "DI_Spread": "Độ Mở Xu Hướng DI",
+                "ADX_Raw": "Cường Độ ADX",
+                "ADX_Quality": "Chất Lượng Trend ADX",
+                "EMA21_Stretch_ATR": "Độ Giãn EMA21/ATR",
+                "MACD_Accel": "Gia Tốc MACD",
+                "Tick_Vol_Ratio": "Đột Biến Volume",
+                "Strategy_Consensus": "Đồng Thuận Chiến Thuật",
+                "PriceAction_Score": "Điểm Price Action",
+                "Swing_Structure_Align": "Cấu Trúc Cản Swing",
+                "Session_Liquidity": "Thanh Khoản Phiên",
+                "Asset_Category": "Nhóm Tài Sản",
+            }
+            imps = dict(st.get("top_feature_importances") or {})
+            if imps:
+                chips = []
+                for k, pct in list(imps.items())[:6]:
+                    vn_name = feat_vn_map.get(k, k)
+                    bars = "█" * max(2, min(8, int(round(float(pct) / 1.8))))
+                    chips.append(
+                        f"<span style='background-color:#1e293b; border:1px solid #38bdf8; border-radius:4px; padding:2px 6px;'>"
+                        f"<b style='color:#fde047;'>{vn_name}</b> <span style='color:#38bdf8;'>{bars}</span> <b>{pct}%</b></span>"
                     )
-                autopsy_sec = (
-                    "\n\n=== 🩺 SỔ GIẢI PHẪU LỆNH THUA & CHIẾN LƯỢC KHẮC PHỤC LẦN SAU ===\n\n"
-                    + "\n\n".join(a_blocks)
+                self.lbl_ai_feature_bars.setText(
+                    "📊 <b style='color:#38bdf8;'>TRỌNG SỐ ĐẶC TRƯNG AI ƯU TIÊN NHẤT:</b> &nbsp;" + " &nbsp; ".join(chips)
                 )
+            else:
+                self.lbl_ai_feature_bars.setText(
+                    "📊 <b style='color:#38bdf8;'>TRỌNG SỐ ĐẶC TRƯNG 18D:</b> Bấm <b>[🧠 Huấn Luyện Sâu 18D]</b> để cập nhật bảng xếp hạng trọng số chỉ báo."
+                )
+
+        if hasattr(self, "lbl_ai_tab3_suggestions"):
+            sug_bullets = []
+            if self._latest_recommendation and self._latest_recommendation.get("bullets_vn"):
+                for b_txt in self._latest_recommendation["bullets_vn"][:2]:
+                    sug_bullets.append(f"• <b>Gợi ý tối ưu cấu hình từ AI:</b> {b_txt}")
+            if autopsies:
+                au0 = autopsies[0]
+                sug_bullets.append(
+                    f"• <b style='color:#f472b6;'>Bài học tự sửa sai mới nhất ({au0.get('symbol')} {au0.get('direction')}):</b> "
+                    f"{au0.get('next_strategy_vn', '')}"
+                )
+            if not sug_bullets:
+                sug_bullets.append(
+                    "• <b>Khuyến nghị từ AI:</b> Ưu tiên sử dụng <b>👑 0. SIÊU PHƯƠNG PHÁP TỔNG HỢP AI</b> kết hợp bật lọc AI để chặn các vùng FOMO RSI nóng & phân kỳ dòng tiền VSA."
+                )
+            self.lbl_ai_tab3_suggestions.setText(
+                "💡 <b style='color:#fde047; font-size:13px;'>GỢI Ý CHIẾN LƯỢC NỔI BẬT TỪ BỘ NÃO AI (CẦN LƯU Ý):</b><br>"
+                + "<br>".join(sug_bullets[:3])
+            )
+
+        rules_lines = override_rules if override_rules is not None else st.get("learned_rules", [])
+        if not rules_lines:
+            rules_lines = ai_eng.synthesize_learned_rules()
+        autopsy_sec = ""
+        if autopsies:
+            a_blocks = []
+            for au in autopsies:
+                causes_txt = " ; ".join(au.get("root_causes", [])[:3])
+                a_blocks.append(
+                    f"• [{au.get('time_str', '')}] #{au.get('ticket')} {au.get('symbol')} {au.get('direction')} "
+                    f"(${float(au.get('pnl', 0.0)):+.2f} | {float(au.get('r_mult', 0.0)):+.2f}R | Đỉnh MFE +{float(au.get('mfe_r', 0.0)):.2f}R | Giữ {au.get('hold_mins', 0)}p)\n"
+                    f"  - Bối cảnh vào: {au.get('entry_summary', '')}\n"
+                    f"  - Nguyên nhân thua: {causes_txt}\n"
+                    f"  - 👉 GỢI Ý AI KHẮC PHỤC LẦN SAU: {au.get('next_strategy_vn', '')}"
+                )
+            autopsy_sec = (
+                "\n\n=== 🩺 SỔ GIẢI PHẪU LỆNH THUA & GỢI Ý KHẮC PHỤC LẦN SAU CỦA AI ===\n\n"
+                + "\n\n".join(a_blocks)
+            )
+        if hasattr(self, "txt_ai_rules"):
             self._set_text_preserve_scroll(
                 self.txt_ai_rules,
                 "=== CÔNG THỨC SIÊU PHƯƠNG PHÁP TỔNG HỢP AI & CÁC QUY TẮC ĐÃ HỌC ===\n\n"
                 + "\n\n".join(rules_lines)
                 + autopsy_sec,
             )
+        self._refresh_live_ai_advisor_banner()
+
+    def refresh_ai_brain_ui(self, reload_from_disk: bool = True):
+        if reload_from_disk or not getattr(self.engine, "ai_engine", None):
+            self.engine.ai_engine = AISelfLearningEngine()
+        samples = self.engine.ai_engine.state.get("total_samples_learned", 0)
+        gen = self.engine.ai_engine.state.get("generation", 1)
+        if hasattr(self, "lbl_ai_stats"):
+            self.lbl_ai_stats.setText(
+                f"🧠 Thế hệ AI: Gen #{gen}  |  Đã học tích lũy: {samples:,} mẫu thực tế  |  "
+                f"Nguồn: {self.last_data_source} ({datetime.datetime.now().strftime('%H:%M:%S')})"
+            )
+        self._update_ai_command_center_widgets()
 
     def sync_all_data_and_ui(self, force_refresh: bool = True):
         if self.engine.connected:
@@ -1665,7 +2619,7 @@ class MT5AutoTraderWindow(QMainWindow):
             mode="TOURNAMENT",
             days=days,
             method_key=self.config.strategy_method,
-            change_desc=f"Đua Top 12 Chiến Thuật ({self._format_horizon_label(days)})",
+            change_desc=f"AI Tự Chọn Phương Pháp & Khung Nến Tối Ưu ({self._format_horizon_label(days)})",
             auto_apply_best=auto_apply_best,
         )
 
@@ -1673,7 +2627,10 @@ class MT5AutoTraderWindow(QMainWindow):
         rank_no = r.get("rank", r_idx + 1)
         m_key = r["method_key"]
         m_name = r["method_name"]
-        tf_tag = r.get("tf_mode", "M15")
+        tf_tag = str(r.get("tf_mode", "M15")).upper()
+        is_horizon_row = str(m_key).startswith("HORIZON_")
+        role_key = m_key if is_horizon_row else str(r.get("combo_key") or f"{m_key}@{tf_tag}")
+        display_name = m_name if is_horizon_row else f"[Khung {tf_tag}]  {m_name}"
         badge = (
             "👑 #1 TỐI ƯU NHẤT"
             if rank_no == 1
@@ -1690,7 +2647,7 @@ class MT5AutoTraderWindow(QMainWindow):
         veto_str = f"Chặn {veto_cnt} ({veto_acc:.0f}% chuẩn)" if veto_cnt > 0 else "Chưa chặn"
         row_vals = [
             badge,
-            m_name,
+            display_name,
             f"[{tf_tag}] {r['total_trades']} lệnh ({r['wins']}W/{r['losses']}L)",
             f"{raw_wr:.1f}% ➔ {ai_wr:.1f}%",
             f"PF {raw_pf:.2f} ➔ {ai_pf:.2f}",
@@ -1701,7 +2658,7 @@ class MT5AutoTraderWindow(QMainWindow):
         ]
         for c_idx, val in enumerate(row_vals):
             cell = QTableWidgetItem(val)
-            cell.setData(Qt.UserRole, m_key)
+            cell.setData(Qt.UserRole, role_key)
             cell.setTextAlignment(Qt.AlignCenter if c_idx != 1 else Qt.AlignLeft | Qt.AlignVCenter)
             if rank_no == 1:
                 cell.setForeground(QColor("#4ade80"))
@@ -1712,16 +2669,19 @@ class MT5AutoTraderWindow(QMainWindow):
             self.tbl_strategy_ranking.setItem(r_idx, c_idx, cell)
 
     def _update_single_method_in_ranking_table(self, m_key: str, res: dict):
+        eff_tf = str(res.get("tf_mode", "M15")).upper()
+        combo_key = f"{m_key}@{eff_tf}"
         for r_idx in range(self.tbl_strategy_ranking.rowCount()):
             first_item = self.tbl_strategy_ranking.item(r_idx, 0)
-            if first_item and first_item.data(Qt.UserRole) == m_key:
+            if first_item and first_item.data(Qt.UserRole) in (combo_key, m_key):
                 rank_txt = first_item.text()
                 rank_no = 1 if "#1" in rank_txt else (2 if "#2" in rank_txt else r_idx + 1)
                 updated_row = {
                     "rank": rank_no,
+                    "combo_key": combo_key,
                     "method_key": m_key,
                     "method_name": STRATEGY_METHODS.get(m_key, m_key),
-                    "tf_mode": res.get("tf_mode", "M15"),
+                    "tf_mode": eff_tf,
                     "total_trades": res.get("total_trades", 0),
                     "wins": res.get("wins", 0),
                     "losses": res.get("losses", 0),
@@ -1743,11 +2703,11 @@ class MT5AutoTraderWindow(QMainWindow):
         item = self.tbl_strategy_ranking.item(row, 0)
         if not item:
             return
-        m_key = item.data(Qt.UserRole)
-        if not m_key:
+        role_key = str(item.data(Qt.UserRole) or "")
+        if not role_key:
             return
-        if str(m_key).startswith("HORIZON_"):
-            cached_res = self.tournament_cache.get(m_key)
+        if role_key.startswith("HORIZON_"):
+            cached_res = self.tournament_cache.get(role_key)
             if cached_res:
                 h_days = int(cached_res.get("days", 30))
                 self.current_backtest_days = h_days
@@ -1758,16 +2718,30 @@ class MT5AutoTraderWindow(QMainWindow):
                 self._render_backtest_result_dict(cached_res, days=h_days, random_window=False)
                 self._update_strategy_badge()
             return
+
+        if "@" in role_key:
+            m_key, row_tf = role_key.split("@", 1)
+        else:
+            m_key, row_tf = role_key, ""
+
         self.config.strategy_method = m_key
+        if row_tf:
+            self._apply_timeframe_sync(row_tf, save_cfg=False)
         self.config.save()
         self._set_combo_by_data(self.cb_bt_method, m_key)
         if hasattr(self, "cb_live_method"):
             self._set_combo_by_data(self.cb_live_method, m_key)
-        cached_m = self.tournament_cache.get(m_key)
-        if cached_m and cached_m.get("recommendation"):
+        cached_m = self.tournament_cache.get(role_key) or self.tournament_cache.get(m_key)
+        if cached_m:
             self._last_bt_params = self._capture_bt_params()
             self._render_backtest_result_dict(cached_m, days=self.current_backtest_days, random_window=False)
             self._update_strategy_badge()
+            self.on_timer_tick()
+            if not cached_m.get("recommendation"):
+                self._schedule_incremental_single_backtest(
+                    force_run=True,
+                    custom_reason=f"Phân tích Cố Vấn AI cho {STRATEGY_METHODS.get(m_key, m_key).split('(')[0].strip()} [{row_tf or self.current_backtest_tf}]",
+                )
         else:
             self._schedule_incremental_single_backtest()
 
@@ -1783,40 +2757,117 @@ class MT5AutoTraderWindow(QMainWindow):
             self.config.strategy_method = strategy_method
         self._schedule_incremental_single_backtest(force_run=bool(force_refresh))
 
+    def _build_ai_upgrade_diff_chips_html(self, sug: dict) -> str:
+        if not isinstance(sug, dict):
+            return ""
+        chips = []
+        sug_m = str(sug.get("strategy_method", self.config.strategy_method))
+        if sug_m != self.config.strategy_method:
+            m_short = STRATEGY_METHODS.get(sug_m, sug_m).split("(")[0].strip()
+            chips.append(f"🎯 Đổi Phương Pháp ➔ {m_short}")
+        sug_tf = str(sug.get("tf_mode", self.current_backtest_tf))
+        if sug_tf != self.current_backtest_tf:
+            chips.append(f"⏱️ Khung Nến: {self.current_backtest_tf} ➔ {sug_tf}")
+        sug_sc = int(sug.get("min_confluence_score", self.config.min_confluence_score))
+        if sug_sc != int(self.config.min_confluence_score):
+            chips.append(f"🎚️ Điểm Lọc: {self.config.min_confluence_score} ➔ {sug_sc}đ")
+        sug_rr = round(float(sug.get("rr_ratio", self.config.rr_ratio)), 2)
+        if abs(sug_rr - float(self.config.rr_ratio)) >= 0.05:
+            chips.append(f"⚖️ Tỷ Lệ R:R: 1:{self.config.rr_ratio:.1f} ➔ 1:{sug_rr:.1f}")
+        sug_rk = round(float(sug.get("risk_pct", self.config.risk_per_trade_pct)), 2)
+        if abs(sug_rk - float(self.config.risk_per_trade_pct)) >= 0.05:
+            chips.append(f"🛡️ Rủi Ro: {self.config.risk_per_trade_pct:.1f}% ➔ {sug_rk:.1f}%")
+        sug_syms = list(sug.get("symbols") or [])
+        if sug_syms and sug_syms != list(self.config.symbols):
+            chips.append(f"🌐 Lọc Mã Tối Ưu: {', '.join(sug_syms)}")
+        if not chips:
+            return ""
+        styled = " &nbsp; ".join(
+            f"<span style='background-color:#422006; color:#fde047; padding:2px 7px; border-radius:4px; font-weight:bold;'>{c}</span>"
+            for c in chips
+        )
+        return f"<br>👉 <b style='color:#fbbf24;'>THÔNG SỐ AI KHUYẾN NGHỊ ĐỔI NGAY:</b> {styled}"
+
     def _render_recommendation_box(self, rec: dict):
         self._latest_recommendation = rec if isinstance(rec, dict) else None
         if not hasattr(self, "lbl_bt_recommendation"):
             return
         if not self._latest_recommendation:
             self.lbl_bt_recommendation.setText(
-                "💡 <b>PHƯƠNG ÁN GỢI Ý SAU BACKTEST:</b> Bấm <b>⚡ Backtest Nhanh</b> hoặc chỉnh 1 thông số bất kỳ để xem đề xuất tối ưu."
+                "💡 <b style='color:#fde047;'>GỢI Ý TỐI ƯU TỪ AI:</b> Bấm <b>⚡ Backtest Nhanh</b> hoặc chỉnh 1 thông số bất kỳ để AI phân tích & đề xuất cấu hình tối ưu."
             )
             self.btn_apply_rec.setEnabled(False)
+            if hasattr(self, "btn_global_ai_apply"):
+                self.btn_global_ai_apply.setEnabled(False)
+                self.btn_global_ai_apply.setText("✅ Cấu Hình Chuẩn")
+                self.btn_global_ai_apply.setStyleSheet(
+                    "background-color: #1e293b; color: #86efac; border: 1px solid #16a34a; "
+                    "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
+                )
             return
 
         grade = str(rec.get("grade", "GOOD")).upper()
-        if grade == "EXCELLENT":
-            bg, bd = "#052e16", "#10b981"
-        elif grade == "CAUTION":
-            bg, bd = "#450a0a", "#ef4444"
-        else:
-            bg, bd = "#2e1d05", "#f59e0b"
-        self.rec_frame.setStyleSheet(
-            f"background-color: {bg}; border: 1px solid {bd}; border-radius: 8px; padding: 5px 10px;"
-        )
-        self.lbl_bt_recommendation.setText(rec.get("compact_html", ""))
         has_up = bool(rec.get("has_upgrade", False))
+        if has_up:
+            bg = "#2b1c04" if grade != "CAUTION" else "#3b0a0a"
+            bd = "#fbbf24" if grade != "CAUTION" else "#f87171"
+            badge_bg, badge_fg, badge_bd = ("#92400e", "#fde047", "#fbbf24") if grade != "CAUTION" else ("#991b1b", "#fef08a", "#f87171")
+            badge_txt = "🤖 GỢI Ý AI MỚI\n⚡ CHÚ Ý ÁP DỤNG!"
+        elif grade == "EXCELLENT":
+            bg, bd = "#052e16", "#10b981"
+            badge_bg, badge_fg, badge_bd = "#065f46", "#a7f3d0", "#34d399"
+            badge_txt = "🤖 ĐÁNH GIÁ AI\n✅ CHUẨN TỐI ƯU"
+        else:
+            bg, bd = "#1e1b4b", "#8b5cf6"
+            badge_bg, badge_fg, badge_bd = "#4c1d95", "#e9d5ff", "#c084fc"
+            badge_txt = "🤖 CỐ VẤN AI\n📊 ĐÃ PHÂN TÍCH"
+
+        self.rec_frame.setStyleSheet(
+            f"QFrame {{ background-color: {bg}; border: 2px solid {bd}; border-radius: 9px; padding: 4px 10px; }}"
+        )
+        if hasattr(self, "lbl_rec_ai_badge"):
+            self.lbl_rec_ai_badge.setText(badge_txt)
+            self.lbl_rec_ai_badge.setStyleSheet(
+                f"background-color: {badge_bg}; color: {badge_fg}; border: 1px solid {badge_bd}; "
+                "border-radius: 7px; padding: 4px 6px; font-size: 11.5px; font-weight: bold;"
+            )
+
+        diff_html = self._build_ai_upgrade_diff_chips_html(rec.get("suggested_config", {})) if has_up else ""
+        base_html = str(rec.get("compact_html", ""))
+        header_tag = (
+            "<span style='background-color:#d97706; color:#ffffff; padding:1px 7px; border-radius:4px; font-weight:bold;'>🔔 AI PHÁT HIỆN CẤU HÌNH TỐT HƠN</span> &nbsp;"
+            if has_up
+            else "<span style='background-color:#059669; color:#ffffff; padding:1px 7px; border-radius:4px; font-weight:bold;'>✅ AI XÁC NHẬN CẤU HÌNH TỐT</span> &nbsp;"
+        )
+        self.lbl_bt_recommendation.setText(header_tag + base_html + diff_html)
         self.btn_apply_rec.setEnabled(has_up)
         if has_up:
-            self.btn_apply_rec.setText("✨ Áp Dụng Phương Án Gợi Ý Sang Live")
+            self.btn_apply_rec.setText("✨ ÁP DỤNG GỢI Ý AI SANG LIVE")
             self.btn_apply_rec.setStyleSheet(
-                "background-color: #059669; color: #ffffff; font-weight: bold; padding: 8px 14px; border-radius: 6px; border: none;"
+                "background-color: #d97706; color: #ffffff; font-weight: bold; font-size: 12px; "
+                "padding: 6px 12px; border-radius: 7px; border: 2px solid #fde047;"
             )
         else:
             self.btn_apply_rec.setText("✅ Chỉ Số Hiện Tại Đã Tối Ưu")
             self.btn_apply_rec.setStyleSheet(
-                "background-color: #1e293b; color: #4ade80; font-weight: bold; padding: 8px 14px; border-radius: 6px; border: 1px solid #16a34a;"
+                "background-color: #1e293b; color: #4ade80; font-weight: bold; font-size: 12px; "
+                "padding: 6px 12px; border-radius: 7px; border: 2px solid #16a34a;"
             )
+        if hasattr(self, "btn_global_ai_apply"):
+            self.btn_global_ai_apply.setEnabled(has_up)
+            if has_up:
+                self.btn_global_ai_apply.setText("✨ Áp Dụng Gợi Ý AI")
+                self.btn_global_ai_apply.setStyleSheet(
+                    "background-color: #d97706; color: #ffffff; border: 1px solid #fde047; "
+                    "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
+                )
+            else:
+                self.btn_global_ai_apply.setText("✅ Cấu Hình Chuẩn")
+                self.btn_global_ai_apply.setStyleSheet(
+                    "background-color: #1e293b; color: #86efac; border: 1px solid #16a34a; "
+                    "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
+                )
+        self._refresh_live_ai_advisor_banner()
 
     def on_apply_recommendation_clicked(self):
         rec = self._latest_recommendation
@@ -1824,8 +2875,8 @@ class MT5AutoTraderWindow(QMainWindow):
             return
         sug = rec["suggested_config"]
         self.config.strategy_method = str(sug.get("strategy_method", self.config.strategy_method))
-        self.current_backtest_tf = str(sug.get("tf_mode", self.current_backtest_tf))
-        self.config.backtest_tf_mode = self.current_backtest_tf
+        sug_tf = str(sug.get("tf_mode", self.current_backtest_tf)).upper()
+        self._apply_timeframe_sync(sug_tf, save_cfg=False)
         self.config.min_confluence_score = int(sug.get("min_confluence_score", self.config.min_confluence_score))
         self.config.rr_ratio = float(sug.get("rr_ratio", self.config.rr_ratio))
         self.config.risk_per_trade_pct = float(sug.get("risk_pct", self.config.risk_per_trade_pct))
@@ -1837,7 +2888,7 @@ class MT5AutoTraderWindow(QMainWindow):
             self.engine._resolve_symbols()
         self.on_timer_tick()
         self.append_log(
-            f"✨ ĐÃ ÁP DỤNG PHƯƠNG ÁN GỢI Ý TỐI ƯU SANG LIVE: "
+            f"✨ ĐÃ ÁP DỤNG PHƯƠNG ÁN GỢI Ý AI SANG LIVE & BACKTEST: "
             f"{STRATEGY_METHODS.get(self.config.strategy_method, self.config.strategy_method).split('(')[0].strip()} | "
             f"Khung {self.current_backtest_tf} | Điểm lọc >= {self.config.min_confluence_score} | "
             f"R:R 1:{self.config.rr_ratio} | Risk {self.config.risk_per_trade_pct}% | Mã: {', '.join(self.config.symbols)}"
@@ -1857,21 +2908,52 @@ class MT5AutoTraderWindow(QMainWindow):
         sign = "+" if res["net_profit"] >= 0 else ""
         mult = res["final_balance"] / max(res["initial_capital"], 1.0)
 
-        # Cập nhật 4 Thẻ KPI Đánh giá độ chính xác AI & Kỳ vọng Acc Real
+        # Cập nhật 4 Thẻ KPI Đánh giá độ chính xác AI, Tỷ lệ cán TP/Trail/BE/SL & Kiểm định Luật Quỹ
         raw_wr = res.get("raw_win_rate", res.get("win_rate", 0.0))
         raw_pf = res.get("raw_profit_factor", res.get("profit_factor", 0.0))
         veto_acc = res.get("ai_veto_accuracy", 0.0)
         v_hard = int(res.get("ai_veto_hard_losses", res.get("ai_veto_losses", 0)))
         v_fake = int(res.get("ai_veto_fakeouts", 0))
         cap_skips = int(res.get("capital_skip_count", 0))
+
+        tp_c = int(res.get("tp_count", 0))
+        tr_c = int(res.get("trail_count", 0))
+        be_c = int(res.get("be_count", 0))
+        sl_c = int(res.get("sl_count", 0))
+        tc_c = int(res.get("time_close_count", 0))
+        tp_pnl = float(res.get("tp_pnl", 0.0))
+        tr_pnl = float(res.get("trail_pnl", 0.0))
+        be_pnl = float(res.get("be_pnl", 0.0))
+        sl_pnl = float(res.get("sl_pnl", 0.0))
+        max_d_dd = float(res.get("max_daily_dd_pct", 0.0))
+        firm_d_lim = float(self.config.prop_firm_daily_limit_pct) if self.config.is_prop_firm_account else 5.0
+        firm_t_lim = float(self.config.prop_firm_total_limit_pct) if self.config.is_prop_firm_account else 10.0
+        prop_pass = (max_d_dd < firm_d_lim) and (float(res["max_dd_pct"]) < firm_t_lim)
+        prop_tag = "✅Đạt Quỹ" if prop_pass else "⚠️Vượt DD Quỹ"
+
         self.kpi_compound.setText(
             f"${res['initial_capital']:,.0f} ➔ ${res['final_balance']:,.2f} ({sign}${res['net_profit']:,.2f} | {mult:.2f}x | {sign}{res['roi_pct']:.1f}%)"
         )
         self.kpi_winrate.setText(
-            f"WR: {raw_wr:.1f}% ➔ {res['win_rate']:.1f}% ({res['wins']}W / {res['losses']}L — {res['total_trades']} lệnh [{res.get('tf_mode', 'M15')}])"
+            f"WR: {raw_wr:.1f}%➔{res['win_rate']:.1f}% | 🎯TP:{tp_c} • 📈Trail:{tr_c} • 🛡️BE:{be_c} • ❌SL:{sl_c} [{res.get('tf_mode', 'M15')}]"
+        )
+        self.kpi_winrate.setToolTip(
+            f"Giải phẫu minh bạch {res['total_trades']} lệnh Backtest (BE +{self.config.breakeven_trigger_r:.2f}R | Trailing +{self.config.trailing_trigger_r:.2f}R):\n"
+            f"• 🎯 Cán trọn Full TP (+{self.config.rr_ratio:.1f}R): {tp_c} lệnh ({res.get('tp_pct', 0):.1f}%) ➔ Lãi +${tp_pnl:,.2f}\n"
+            f"• 📈 Chốt lãi Trailing Stop: {tr_c} lệnh ({res.get('trail_pct', 0):.1f}%) ➔ Lãi +${tr_pnl:,.2f}\n"
+            f"• 🛡️ Khóa Hòa Vốn BE (+0.22R cứu lỗ): {be_c} lệnh ({res.get('be_pct', 0):.1f}%) ➔ +${be_pnl:,.2f}\n"
+            f"• ⏱️ Đóng hết phiên: {tc_c} lệnh ➔ ${float(res.get('time_close_pnl', 0)):+,.2f}\n"
+            f"• ❌ Chạm Stop Loss (-1.0R): {sl_c} lệnh ({res.get('sl_pct', 0):.1f}%) ➔ -${abs(sl_pnl):,.2f}\n"
+            f"👉 Tổng tiền thắng chủ lực đến từ Full TP + Trailing (+${tp_pnl + tr_pnl:,.2f})!"
         )
         self.kpi_pf_dd.setText(
-            f"PF: {raw_pf:.2f} ➔ {res['profit_factor']:.2f}  |  Max DD: {res['max_dd_pct']}%"
+            f"PF: {raw_pf:.2f}➔{res['profit_factor']:.2f} | DD:{res['max_dd_pct']}% (Ngày:{max_d_dd:.1f}%) {prop_tag}"
+        )
+        self.kpi_pf_dd.setToolTip(
+            f"Kiểm định độ an toàn Tài Khoản Quỹ (Prop Firm):\n"
+            f"• Sụt giảm Ngày lớn nhất (Max Daily DD): {max_d_dd:.2f}% (Trần Quỹ: {firm_d_lim:.1f}%)\n"
+            f"• Sụt giảm Tổng lớn nhất (Max Overall DD): {res['max_dd_pct']:.2f}% (Trần Quỹ: {firm_t_lim:.1f}%)\n"
+            f"• Kết luận: {'✅ ĐẠT CHUẨN AN TOÀN TRADE QUỸ' if prop_pass else '⚠️ CẦN GIẢM RISK%/LỆNH KHI ĐÁNH QUỸ'}"
         )
         self.kpi_ai_gen.setText(
             f"Gen #{gen} | Chặn {res['ai_veto_count']} bẫy chỉ số ({veto_acc:.0f}% chuẩn | Cứu +{res['ai_saved_r']}R)"
@@ -1890,19 +2972,25 @@ class MT5AutoTraderWindow(QMainWindow):
             p_parts.append(f"{sym}: {st['w']}W/{st['l']}L ({p_sign}${st['pnl']:,.1f})")
 
         self.trades_group.setTitle(
-            f"📋 CHI TIẾT {res['total_trades']} LỆNH LÃI KÉP — {method_name.split('(')[0].strip()}  |  " + "   ".join(p_parts)
+            f"📋 NHẬT KÝ CHI TIẾT {res['total_trades']} LỆNH ({method_name.split('(')[0].strip()})"
         )
+        summary_line = (
+            f"🎯 Full TP: {tp_c} (+${tp_pnl:,.0f})  |  📈 Trailing: {tr_c} (+${tr_pnl:,.0f})  |  "
+            f"🛡️ Hòa vốn BE: {be_c}  |  ❌ SL: {sl_c}  •  " + "   ".join(p_parts)
+        )
+        if hasattr(self, "lbl_trades_summary"):
+            self.lbl_trades_summary.setText(summary_line)
+            self.lbl_trades_summary.setToolTip(summary_line)
 
         if hasattr(self, "lbl_ai_stats"):
             self.lbl_ai_stats.setText(
-                f"🧠 Siêu Tổ Hợp LightGBM + PyTorch Attention 18D (Gen #{gen})  |  Đã học: {res.get('ai_samples', 0)} mẫu ({self.last_data_source})  |  "
+                f"🧠 Siêu Tổ Hợp LightGBM + PyTorch Attention 18D (Gen #{gen})  |  Đã học: {res.get('ai_samples', 0):,} mẫu ({self.last_data_source})  |  "
                 f"Chặn {res.get('ai_veto_count', 0)} bẫy (+{res.get('ai_saved_r', 0)}R)"
             )
-            rules_lines = res.get("learned_rules", [])
-            self._set_text_preserve_scroll(
-                self.txt_ai_rules,
-                "=== CÔNG THỨC SIÊU PHƯƠNG PHÁP TỔNG HỢP AI & CÁC QUY TẮC ĐÃ HỌC ===\n\n"
-                + "\n\n".join(rules_lines),
+            self._update_ai_command_center_widgets(
+                veto_cnt=int(res.get("ai_veto_count", 0)),
+                saved_r=float(res.get("ai_saved_r", 0.0)),
+                override_rules=res.get("learned_rules") or None,
             )
 
         if not self.engine.connected:
@@ -1944,9 +3032,9 @@ class MT5AutoTraderWindow(QMainWindow):
 
         if 0 <= cur_row < len(trades):
             self.tbl_bt.setCurrentCell(cur_row, 0)
+        self.tbl_bt.setUpdatesEnabled(True)
         self.tbl_bt.verticalScrollBar().setValue(v_scroll)
         self.tbl_bt.horizontalScrollBar().setValue(h_scroll)
-        self.tbl_bt.setUpdatesEnabled(True)
 
     # -------------------------------------------------------------------------
     # KẾT NỐI EXNESS MT5 & AUTO TRADE LÃI KÉP
@@ -1958,18 +3046,21 @@ class MT5AutoTraderWindow(QMainWindow):
             ok, _ = self.engine.connect()
             if ok:
                 self._auto_sync_capital_if_needed()
-                self.lbl_conn_status.setText("🟢 ĐÃ KẾT NỐI EXNESS MT5")
+                det_lbl = self.config.detected_broker_name or "MT5"
+                self.lbl_conn_status.setText(f"🟢 ĐÃ KẾT NỐI: {det_lbl.upper()}")
                 self.lbl_conn_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #4ade80; border: none;")
                 self.btn_connect.setText("🔌 Ngắt Kết Nối")
                 self.auto_trading_enabled = bool(getattr(self.config, "auto_trade_enabled", False))
                 self._sync_auto_trade_button_ui()
+                self._load_config_to_ui()
                 self.sync_all_data_and_ui(force_refresh=True)
                 self.scan_timer.start(max(2, self.config.scan_interval_sec) * 1000)
+                self._trigger_server_ping()
             else:
                 QMessageBox.warning(
                     self,
-                    "Chưa Kết Nối Được Exness MT5",
-                    "Hãy mở phần mềm MetaTrader 5 Exness và đăng nhập tài khoản trước khi kết nối!",
+                    "Chưa Kết Nối Được MetaTrader 5",
+                    "Hãy mở phần mềm MetaTrader 5 (Quỹ FTMO / The5ers / FundedNext hoặc Sàn Exness / IC Markets...) và đăng nhập tài khoản trước khi kết nối!",
                 )
         else:
             self.user_manually_disconnected = True
@@ -1993,6 +3084,13 @@ class MT5AutoTraderWindow(QMainWindow):
             QMessageBox.warning(self, "Thông báo từ Exness MT5", msg)
 
     def toggle_auto_trade(self):
+        if not self.engine.server_access_approved:
+            QMessageBox.warning(
+                self,
+                "Server Chưa Cấp Phép",
+                f"Chưa nhận được sự đồng ý từ Server License:\n{self.engine.server_deny_reason or 'Vui lòng đăng nhập lại!'}"
+            )
+            return
         if not self.engine.connected:
             ok, _ = self.engine.connect()
             if not ok:
@@ -2006,15 +3104,13 @@ class MT5AutoTraderWindow(QMainWindow):
         self.auto_trading_enabled = not self.auto_trading_enabled
         self.config.auto_trade_enabled = self.auto_trading_enabled
         self.config.save()
+        self._sync_auto_trade_button_ui()
         if self.auto_trading_enabled:
-            self.btn_auto.setText("⏸️ ĐANG CHẠY AUTO LÃI KÉP (Bấm để dừng)")
-            self.btn_auto.setStyleSheet("background-color: #d97706; padding: 6px 14px;")
             method_label = STRATEGY_METHODS.get(self.config.strategy_method, self.config.strategy_method)
             self.append_log(f"🚀 ĐÃ BẬT AUTO TRADE LÃI KÉP TRÊN EXNESS MT5 | Phương pháp: {method_label}")
+            self._trigger_server_ping()
             self.on_timer_tick()
         else:
-            self.btn_auto.setText("▶️ BẬT AUTO TRADE (LÃI KÉP)")
-            self.btn_auto.setStyleSheet("background-color: #0d9488; padding: 6px 14px;")
             self.append_log("⏸️ Đã tạm dừng tự động vào lệnh mới (Vẫn tiếp tục quét Radar và quản lý SL/TP lệnh đang mở).")
             self.on_timer_tick()
         self.update_live_heartbeat_banner()
@@ -2032,11 +3128,251 @@ class MT5AutoTraderWindow(QMainWindow):
             self.engine.close_all_positions("Người dùng bấm nút Đóng Khẩn Cấp")
             self.on_timer_tick()
 
+    def on_live_ai_action_clicked(self):
+        if self._latest_recommendation and self._latest_recommendation.get("has_upgrade"):
+            self.on_apply_recommendation_clicked()
+            return
+        if self.last_scan_rows_cache:
+            best_row = max(
+                self.last_scan_rows_cache,
+                key=lambda r: (
+                    1 if (r.get("direction") in ("BUY", "SELL") and r.get("approved")) else 0,
+                    int(r.get("score", 0)),
+                    float(r.get("est_winrate", 0.0)),
+                ),
+            )
+            self.selected_scanner_symbol = best_row.get("symbol")
+            self._render_scan_decision_report(self.last_scan_rows_cache)
+            for r_i in range(self.tbl_scanner.rowCount()):
+                it = self.tbl_scanner.item(r_i, 0)
+                if it and it.text().strip() == self.selected_scanner_symbol:
+                    self.tbl_scanner.selectRow(r_i)
+                    break
+
+    def _refresh_live_ai_advisor_banner(self):
+        ai_st = self.engine.ai_engine.state if hasattr(self, "engine") and hasattr(self.engine, "ai_engine") else {}
+        gen = int(ai_st.get("generation", 1))
+        samples = int(ai_st.get("total_samples_learned", 0))
+        lgb_on = bool(ai_st.get("lgbm_ready", False))
+        pt_on = bool(ai_st.get("pytorch_ready", False))
+        live_cnt = len(ai_st.get("learned_mt5_tickets", []) or [])
+
+        if hasattr(self, "lbl_ai_core_badges"):
+            lgb_tag = "<span style='color:#4ade80; font-weight:bold;'>🌲 LightGBM 280 Cây: BẬT</span>" if lgb_on else "<span style='color:#94a3b8;'>🌲 LightGBM: Chờ</span>"
+            pt_tag = "<span style='color:#38bdf8; font-weight:bold;'>🧬 PyTorch 18D: BẬT</span>" if pt_on else "<span style='color:#94a3b8;'>🧬 PyTorch: Chờ</span>"
+            self.lbl_ai_core_badges.setText(
+                f"{lgb_tag} &nbsp;•&nbsp; {pt_tag} &nbsp;•&nbsp; "
+                f"<span style='color:#fde047; font-weight:bold;'>Gen #{gen} ({samples:,} mẫu • {live_cnt} lệnh MT5)</span>"
+            )
+
+        rows = list(self.last_scan_rows_cache or [])
+        has_cfg_up = bool(self._latest_recommendation and self._latest_recommendation.get("has_upgrade"))
+        eff_thr = self._get_effective_min_score()
+
+        ready_rows = [r for r in rows if r.get("direction") in ("BUY", "SELL") and r.get("approved", False)]
+        vetoed_rows = [r for r in rows if r.get("technical_ready", r.get("direction") in ("BUY", "SELL")) and not r.get("approved", True)]
+
+        mode = "SCAN"
+        global_hint_html = "💡 <b>GỢI Ý AI:</b> Đang giám sát cấu trúc nến & dòng tiền VSA 18 chiều..."
+        line1 = "🤖 <b style='color:#fde047;'>CỐ VẤN AI TRỰC TIẾP:</b> Chưa có dữ liệu quét cho danh mục hiện tại."
+
+        if ready_rows:
+            mode = "READY"
+            b = max(ready_rows, key=lambda x: (int(x.get("score", 0)), float(x.get("est_winrate", 0.0))))
+            cta = (
+                "Auto Trade đang BẬT — AI tự động kiểm tra khớp lệnh an toàn!"
+                if self.auto_trading_enabled and self.engine.connected
+                else (
+                    "Hãy bấm [▶️ BẬT AUTO TRADE] góc trên phải để AI tự vào lệnh!"
+                    if self.engine.connected
+                    else "Hãy bấm [🔌 Kết Nối MT5] góc trên để AI giao dịch trực tiếp!"
+                )
+            )
+            rm = float(b.get("ai_risk_mult", 1.0))
+            line1 = (
+                f"🔥 <b style='color:#4ade80;'>GỢI Ý AI — CƠ HỘI ĐẠT CHUẨN VÀO LỆNH:</b> "
+                f"<span style='background-color:#065f46; color:#fef08a; padding:2px 8px; border-radius:4px; font-weight:bold;'>"
+                f"{b['symbol']} {b['direction']} #{b.get('entry_tf', 'M15')}</span> &nbsp;•&nbsp; "
+                f"Điểm AI: <b style='color:#4ade80;'>{b['score']}/100</b> &nbsp;•&nbsp; "
+                f"Xác suất thắng AI: <b style='color:#4ade80;'>{b.get('est_winrate', 50.0):.1f}%</b> "
+                f"(Hệ số vốn AI: {rm:.2f}x ➔ {b['lot']} lot | SL {b['sl_pips']}p / TP {b['tp_pips']}p)<br>"
+                f"👉 <b style='color:#fde047;'>KHUYẾN NGHỊ HÀNH ĐỘNG:</b> {cta}"
+            )
+            global_hint_html = (
+                f"🔥 <b>TÍN HIỆU AI ĐẠT CHUẨN:</b> <b style='color:#4ade80;'>{b['symbol']} {b['direction']}</b> "
+                f"({b['score']}/100 • AI Win ~{b.get('est_winrate', 50.0):.1f}%) — {cta}"
+            )
+        elif vetoed_rows:
+            mode = "VETO"
+            v = max(vetoed_rows, key=lambda x: int(x.get("score", 0)))
+            ai_why = v.get("ai_note") or (v.get("ai_failed_factors") or ["Phát hiện bẫy chỉ số / dòng tiền ngược"])[0]
+            ai_why_short = str(ai_why).replace("🛑", "").replace("🛡️", "").strip()[:105]
+            cand_d = v.get("direction") or v.get("candidate_direction", "")
+            line1 = (
+                f"🛡️ <b style='color:#fb923c;'>CẢNH BÁO AI — VỪA CHẶN BẪY THỊ TRƯỜNG:</b> "
+                f"<span style='background-color:#7c2d12; color:#fde047; padding:2px 8px; border-radius:4px; font-weight:bold;'>"
+                f"{v['symbol']} {cand_d}</span> đạt tín hiệu kỹ thuật thô nhưng bị AI từ chối: "
+                f"<b style='color:#fed7aa;'>{ai_why_short}</b><br>"
+                f"👉 <b style='color:#fde047;'>GỢI Ý TỪ AI:</b> Tuyệt đối không FOMO vào lệnh tay ngược cảnh báo AI — Đứng ngoài bảo vệ vốn!"
+            )
+            global_hint_html = (
+                f"🛡️ <b>AI VỪA CHẶN BẪY:</b> <b style='color:#fb923c;'>{v['symbol']} {cand_d}</b> "
+                f"({ai_why_short[:68]}) ➔ Đứng ngoài giữ vốn!"
+            )
+        elif rows:
+            b = max(rows, key=lambda x: (int(x.get("score", 0)), float(x.get("est_winrate", 0.0))))
+            cand_d = b.get("candidate_direction", "BUY")
+            miss_list = list(b.get("failed_factors") or [])
+            miss_txt = str(miss_list[0])[:88] if miss_list else "Đang chờ nến đóng xác nhận xung lực"
+            line1 = (
+                f"🔭 <b style='color:#c084fc;'>GỢI Ý QUAN SÁT TỪ CỐ VẤN AI:</b> "
+                f"Cặp tiềm năng số #1 hiện tại là <span style='background-color:#3b0764; color:#fde047; padding:2px 8px; border-radius:4px; font-weight:bold;'>"
+                f"{b['symbol']} (Nghiêng {cand_d})</span> &nbsp;•&nbsp; "
+                f"Điểm AI & KT: <b>{b['score']}/{eff_thr}</b> &nbsp;•&nbsp; "
+                f"Dự báo Win AI: <b style='color:#38bdf8;'>{b.get('est_winrate', 50.0):.1f}%</b><br>"
+                f"👉 <b style='color:#fde047;'>GỢI Ý HÀNH ĐỘNG:</b> Kiên nhẫn chờ đủ ngưỡng &ge; {eff_thr}đ (Còn thiếu: <i>{miss_txt}</i>)"
+            )
+            global_hint_html = (
+                f"🤖 <b>GỢI Ý CỐ VẤN AI:</b> Theo dõi <b style='color:#fde047;'>{b['symbol']} ({cand_d})</b> "
+                f"({b['score']}/{eff_thr}đ • AI Win ~{b.get('est_winrate', 50.0):.1f}%) — Chờ nến xác nhận!"
+            )
+
+        extra_lines = []
+        live_tactics = list(getattr(self.engine, "live_position_tactics", []) or [])
+        if live_tactics:
+            lt0 = live_tactics[0]
+            extra_lines.append(
+                f"⚡ <b style='color:#38bdf8;'>Gợi ý AI cho lệnh đang mở:</b> {lt0.get('tactic_short', '')}"
+            )
+        else:
+            now_ts = datetime.datetime.now().timestamp()
+            if hasattr(self.engine, "ai_engine"):
+                for sym_k in (self.engine.ai_engine.state.get("symbol_next_tactics", {}) or {}).keys():
+                    act = self.engine.ai_engine.get_active_symbol_tactic(sym_k, now_ts)
+                    if act:
+                        extra_lines.append(
+                            f"🩺 <b style='color:#f472b6;'>Chiến thuật AI tự sửa sai trên {sym_k}:</b> {str(act.get('next_plan_vn', ''))[:110]}"
+                        )
+                        break
+
+        if has_cfg_up:
+            sug = self._latest_recommendation.get("suggested_config", {})
+            diff_short = self._build_ai_upgrade_diff_chips_html(sug).replace("<br>👉 ", "")
+            if diff_short:
+                extra_lines.append(f"🔔 {diff_short}")
+            else:
+                extra_lines.append(
+                    "🔔 <b style='color:#fde047;'>GỢI Ý NÂNG CẤP TỪ BACKTEST AI:</b> Đã tìm thấy bộ cấu hình tối ưu hơn — Bấm nút bên phải để áp dụng ngay!"
+                )
+            global_hint_html = (
+                "🔔 <b style='color:#fde047;'>AI CÓ GỢI Ý TỐI ƯU CẤU HÌNH MỚI!</b> "
+                "Đã tìm thấy bộ thông số hiệu quả hơn cho tài khoản ➔ Bấm <b>[✨ Áp Dụng Gợi Ý AI]</b> ngay!"
+            )
+
+        if hasattr(self, "lbl_global_ai_hint"):
+            if has_cfg_up:
+                self.lbl_global_ai_hint.setStyleSheet(
+                    "background-color: #451a03; color: #fde047; border: 1px solid #fbbf24; "
+                    "border-radius: 5px; padding: 3px 10px; font-size: 12px;"
+                )
+            elif mode == "READY":
+                self.lbl_global_ai_hint.setStyleSheet(
+                    "background-color: #052e16; color: #a7f3d0; border: 1px solid #22c55e; "
+                    "border-radius: 5px; padding: 3px 10px; font-size: 12px;"
+                )
+            else:
+                self.lbl_global_ai_hint.setStyleSheet(
+                    "background-color: #261c4a; color: #fde047; border: 1px solid #a855f7; "
+                    "border-radius: 5px; padding: 3px 10px; font-size: 12px;"
+                )
+            self.lbl_global_ai_hint.setText(global_hint_html)
+
+        if not hasattr(self, "live_ai_advisor_frame"):
+            return
+
+        self._live_ai_banner_mode = mode
+        full_html = line1 + ("<br>" + " &nbsp;|&nbsp; ".join(extra_lines) if extra_lines else "")
+        self.lbl_live_ai_advice.setText(full_html)
+
+        if mode == "READY":
+            self.live_ai_advisor_frame.setStyleSheet(
+                "QFrame { background-color: #052e16; border: 2px solid #22c55e; border-radius: 9px; padding: 5px 10px; }"
+            )
+            self.lbl_live_ai_badge.setText("🔥 AI KHUYẾN NGHỊ\nĐỦ CHUẨN VÀO!")
+            self.lbl_live_ai_badge.setStyleSheet(
+                "background-color: #065f46; color: #fde047; border: 1px solid #4ade80; "
+                "border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: bold;"
+            )
+        elif mode == "VETO":
+            self.live_ai_advisor_frame.setStyleSheet(
+                "QFrame { background-color: #2c1206; border: 2px solid #f97316; border-radius: 9px; padding: 5px 10px; }"
+            )
+            self.lbl_live_ai_badge.setText("🛡️ AI CHẶN BẪY\nBẢO VỆ VỐN!")
+            self.lbl_live_ai_badge.setStyleSheet(
+                "background-color: #9a3412; color: #fef08a; border: 1px solid #fb923c; "
+                "border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: bold;"
+            )
+        else:
+            bd_col = "#fbbf24" if has_cfg_up else "#8b5cf6"
+            bg_col = "#241a06" if has_cfg_up else "#171130"
+            self.live_ai_advisor_frame.setStyleSheet(
+                f"QFrame {{ background-color: {bg_col}; border: 2px solid {bd_col}; border-radius: 9px; padding: 5px 10px; }}"
+            )
+            self.lbl_live_ai_badge.setText("🔔 CÓ GỢI Ý AI\nCẤU HÌNH MỚI!" if has_cfg_up else "🤖 CỐ VẤN AI LIVE\n⚡ GỢI Ý TRỰC TIẾP")
+            self.lbl_live_ai_badge.setStyleSheet(
+                "background-color: #78350f; color: #fde047; border: 1px solid #fbbf24; border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: bold;"
+                if has_cfg_up
+                else "background-color: #4c1d95; color: #fde047; border: 1px solid #c084fc; border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: bold;"
+            )
+
+        if has_cfg_up:
+            self.btn_live_ai_action.setText("✨ Áp Dụng Gợi Ý Cấu Hình AI")
+            self.btn_live_ai_action.setStyleSheet(
+                "background-color: #d97706; color: #ffffff; font-weight: bold; font-size: 12px; "
+                "padding: 9px 14px; border-radius: 7px; border: 2px solid #fde047;"
+            )
+        else:
+            self.btn_live_ai_action.setText("📌 Ghim Phân Tích AI Top #1")
+            self.btn_live_ai_action.setStyleSheet(
+                "background-color: #6d28d9; color: #fde047; font-weight: bold; font-size: 12px; "
+                "padding: 9px 14px; border-radius: 7px; border: 1px solid #c084fc;"
+            )
+
+    def _pulse_ai_suggestion_highlights(self):
+        """Hiệu ứng viền sáng nhịp nhàng (giữ nguyên độ dày 2px, không giật layout) khi AI có gợi ý quan trọng"""
+        p = self.heartbeat_pulse_toggle
+        has_up = bool(self._latest_recommendation and self._latest_recommendation.get("has_upgrade"))
+        if has_up and hasattr(self, "rec_frame"):
+            grade = str(self._latest_recommendation.get("grade", "GOOD")).upper()
+            bg = "#3b0a0a" if grade == "CAUTION" else "#2b1c04"
+            bd = ("#fde047" if p else "#d97706") if grade != "CAUTION" else ("#fca5a5" if p else "#ef4444")
+            self.rec_frame.setStyleSheet(
+                f"QFrame {{ background-color: {bg}; border: 2px solid {bd}; border-radius: 9px; padding: 4px 10px; }}"
+            )
+        mode = getattr(self, "_live_ai_banner_mode", "SCAN")
+        if hasattr(self, "live_ai_advisor_frame"):
+            if mode == "READY":
+                bd_l = "#4ade80" if p else "#16a34a"
+                self.live_ai_advisor_frame.setStyleSheet(
+                    f"QFrame {{ background-color: #052e16; border: 2px solid {bd_l}; border-radius: 9px; padding: 5px 10px; }}"
+                )
+            elif mode == "VETO":
+                bd_l = "#fdba74" if p else "#ea580c"
+                self.live_ai_advisor_frame.setStyleSheet(
+                    f"QFrame {{ background-color: #2c1206; border: 2px solid {bd_l}; border-radius: 9px; padding: 5px 10px; }}"
+                )
+            elif has_up:
+                bd_l = "#fde047" if p else "#d97706"
+                self.live_ai_advisor_frame.setStyleSheet(
+                    f"QFrame {{ background-color: #241a06; border: 2px solid {bd_l}; border-radius: 9px; padding: 5px 10px; }}"
+                )
+
     def update_live_heartbeat_banner(self):
         """Cập nhật thanh nhịp tim mỗi 1 giây để người dùng luôn thấy rõ tool đang sống, đang quét & lý do Vào/Chờ lệnh"""
         if not hasattr(self, "lbl_heartbeat_status"):
             return
         self.heartbeat_pulse_toggle = not self.heartbeat_pulse_toggle
+        self._pulse_ai_suggestion_highlights()
         interval_s = max(2, int(self.config.scan_interval_sec))
 
         if not self.engine.connected:
@@ -2198,7 +3534,7 @@ class MT5AutoTraderWindow(QMainWindow):
             self._populate_positions_table(positions)
             scan_rows = self.engine.scan_and_trade(auto_execute=self.auto_trading_enabled, log_full_report=True)
         else:
-            scan_rows = scan_live_demo_market(self.config.symbols, self.config)
+            scan_rows = scan_live_demo_market(self.config.symbols, self.config, allow_network_fetch=True)
             lines = ["📋 [BÁO CÁO KIỂM TRA OFFLINE TOÀN DIỆN]:"]
             for row in scan_rows:
                 top_fail = row["failed_factors"][0] if row.get("failed_factors") else "Đủ chuẩn kỹ thuật"
@@ -2218,15 +3554,18 @@ class MT5AutoTraderWindow(QMainWindow):
         if not self.user_manually_disconnected and not self.engine.connected:
             if self.engine.ensure_connected(quiet=True):
                 self._auto_sync_capital_if_needed()
-                self.lbl_conn_status.setText("🟢 ĐÃ KẾT NỐI EXNESS MT5")
+                det_lbl = self.config.detected_broker_name or "MT5"
+                self.lbl_conn_status.setText(f"🟢 ĐÃ KẾT NỐI: {det_lbl.upper()}")
                 self.lbl_conn_status.setStyleSheet("font-size: 13px; font-weight: bold; color: #4ade80; border: none;")
                 self.btn_connect.setText("🔌 Ngắt Kết Nối")
                 self.auto_trading_enabled = bool(getattr(self.config, "auto_trade_enabled", False))
                 self._sync_auto_trade_button_ui()
+                self._load_config_to_ui()
                 self.tabs.setCurrentIndex(1)
-                self.append_log("🔄 Đã tự động kết nối Exness MT5 & khôi phục trạng thái Auto Trade thành công!")
+                self.append_log(f"🔄 Đã tự động kết nối MT5 [{det_lbl}] & khôi phục trạng thái giao dịch thành công!")
 
         if not self.engine.connected:
+            self._refresh_live_prop_guard_banner(None)
             rows = scan_live_demo_market(self.config.symbols, self.config)
             self.last_scan_rows_cache = rows
             self._populate_scanner_table(rows)
@@ -2249,18 +3588,22 @@ class MT5AutoTraderWindow(QMainWindow):
                 self._load_config_to_ui()
                 if hasattr(self, "_update_strategy_badge"):
                     self._update_strategy_badge()
+            det_short = summary.get("detected_broker") or summary["server"]
+            self.lbl_conn_status.setText(f"🟢 {str(det_short).upper()}")
             algo_tag = "Algo MT5: BẬT ✅" if summary.get("algo_ready", summary.get("trade_expert")) else "Algo MT5: TẮT ⚠️"
             pnl_sign = "+" if summary["profit"] >= 0 else ""
             self.lbl_account.setText(
-                f"TK #{summary['login']} ({summary['server']}) | Balance: ${summary['balance']:,.2f} | "
+                f"TK #{summary['login']} ({det_short}) | Balance: ${summary['balance']:,.2f} | "
                 f"Equity: ${summary['equity']:,.2f} ({pnl_sign}${summary['profit']:,.2f}) | {algo_tag}"
             )
             self.lbl_live_equity.setText(
-                f"💰 Balance: ${summary['balance']:,.2f}  |  Equity Lãi Kép: ${summary['equity']:,.2f} ({pnl_sign}${summary['profit']:,.2f})  |  "
-                f"Sụt giảm ngày: {summary['daily_dd_pct']:.2f}% / Khóa {self.config.max_daily_dd_pct:.1f}%  |  Đồng bộ: {now_str}"
+                f"💰 Balance: ${summary['balance']:,.2f}  |  Equity: ${summary['equity']:,.2f} ({pnl_sign}${summary['profit']:,.2f})  |  "
+                f"Lỗ ngày: {summary['daily_dd_pct']:.2f}% / Phanh {self.config.max_daily_dd_pct:.1f}%  |  Đồng bộ: {now_str}"
             )
+            self._refresh_live_prop_guard_banner(summary)
 
         positions = self.engine.manage_open_positions()
+        self._last_positions_cache = list(positions or [])
         self.last_open_positions_count = len(positions)
         self._populate_positions_table(positions)
 
@@ -2271,9 +3614,9 @@ class MT5AutoTraderWindow(QMainWindow):
         sens_short = SENSITIVITY_MODES.get(
             getattr(self.config, "sensitivity_mode", "BALANCED_SNIPER"), "⚖️ Cân Bằng"
         ).split("(")[0].strip()
-        mode_tag = "🚀 AUTO TRADE: ĐANG BẬT" if self.auto_trading_enabled else "⏸️ CHỈ QUÉT RADAR (Chưa bật Auto Trade)"
+        mode_tag = "🚀 AUTO: BẬT" if self.auto_trading_enabled else "⏸️ CHỈ QUÉT RADAR"
         self.scanner_group.setTitle(
-            f"📡 RADAR TRỰC TIẾP — Chu kỳ #{cyc} ({now_str})  |  {mode_tag}  |  {sens_short} (Ngưỡng >= {eff_thr}/100)"
+            f"📡 RADAR TRỰC TIẾP — Chu kỳ #{cyc} ({now_str}) | {mode_tag} | {sens_short} (≥{eff_thr}đ)"
         )
         self._populate_scanner_table(scan_rows)
         self._render_scan_decision_report(scan_rows)
@@ -2291,6 +3634,19 @@ class MT5AutoTraderWindow(QMainWindow):
             st_txt = str(item.get("status", ""))
             est_wr = float(item.get("est_winrate", 50.0))
             tip_txt = item.get("diagnostic_report", "")
+            tech_rdy = bool(item.get("technical_ready", item.get("direction") in ("BUY", "SELL")))
+            ai_ok = bool(item.get("approved", True))
+            if tech_rdy and ai_ok and not st_txt.startswith("✅"):
+                verdict_col = f"🔥 [AI KHUYẾN NGHỊ] {st_txt}  •  {item['reasons']}"
+            elif tech_rdy and not ai_ok:
+                verdict_col = f"🛡️ [AI CHẶN BẪY] {st_txt}  •  {item['reasons']}"
+            else:
+                verdict_col = f"{st_txt}  •  {item['reasons']}"
+            row_bg = (
+                QColor("#072a1d")
+                if (tech_rdy and ai_ok)
+                else (QColor("#2c1507") if (tech_rdy and not ai_ok) else QColor("#1e293b" if r_idx % 2 == 0 else "#172033"))
+            )
             vals = [
                 item["symbol"],
                 str(item["price"]),
@@ -2299,10 +3655,10 @@ class MT5AutoTraderWindow(QMainWindow):
                 str(item["adx"]),
                 str(item["rsi"]),
                 f"{item['score']} / 100",
-                f"{est_wr:.1f}%",
+                f"🧠 {est_wr:.1f}%",
                 f"SL {item['sl_pips']}p / TP {item['tp_pips']}p",
                 f"{item['lot']} lot",
-                f"{st_txt}  •  {item['reasons']}",
+                verdict_col,
             ]
             for c_idx, text in enumerate(vals):
                 cell = self.tbl_scanner.item(r_idx, c_idx)
@@ -2312,6 +3668,7 @@ class MT5AutoTraderWindow(QMainWindow):
                     self.tbl_scanner.setItem(r_idx, c_idx, cell)
                 else:
                     cell.setText(text)
+                cell.setBackground(row_bg)
                 if tip_txt:
                     cell.setToolTip(tip_txt)
 
@@ -2349,10 +3706,13 @@ class MT5AutoTraderWindow(QMainWindow):
                     else:
                         cell.setForeground(QColor("#cbd5e1"))
 
+        h_scroll = self.tbl_scanner.horizontalScrollBar().value()
         if 0 <= cur_row < len(rows):
             self.tbl_scanner.setCurrentCell(cur_row, 0)
-        self.tbl_scanner.verticalScrollBar().setValue(v_scroll)
         self.tbl_scanner.setUpdatesEnabled(True)
+        self.tbl_scanner.verticalScrollBar().setValue(v_scroll)
+        self.tbl_scanner.horizontalScrollBar().setValue(h_scroll)
+        self._refresh_live_ai_advisor_banner()
 
     def _populate_positions_table(self, positions):
         v_scroll = self.tbl_positions.verticalScrollBar().value()
@@ -2403,7 +3763,158 @@ class MT5AutoTraderWindow(QMainWindow):
                     cell.setToolTip(tip_txt)
                 cell.setForeground(tactic_color_map.get(tactic_code, color) if c_idx == 10 else color)
 
+        h_scroll = self.tbl_positions.horizontalScrollBar().value()
         if 0 <= cur_row < len(positions):
             self.tbl_positions.setCurrentCell(cur_row, 0)
-        self.tbl_positions.verticalScrollBar().setValue(v_scroll)
         self.tbl_positions.setUpdatesEnabled(True)
+        self.tbl_positions.verticalScrollBar().setValue(v_scroll)
+        self.tbl_positions.horizontalScrollBar().setValue(h_scroll)
+
+    def _apply_auth_entitlements_to_engine(self):
+        ent = self.auth_manager.get_entitlements()
+        self.engine.server_access_approved = bool(self.auth_manager.server_approved or not self.auth_manager.is_online_mode)
+        self.engine.entitlement_allow_real = bool(ent.get("allowRealAccount", True))
+        self.engine.entitlement_max_lot = ent.get("maxLotSize", None)
+
+    def _refresh_account_server_pill(self):
+        if not hasattr(self, "btn_account_server"):
+            return
+        u = self.auth_manager.user or {}
+        sub = self.auth_manager.subscription or {}
+        tier = str(sub.get("tier", "PRO")).upper()
+        email = str(u.get("email", "Tài Khoản") or "Tài Khoản")
+        short_user = email.split("@")[0][:10]
+        if self.auth_manager.is_online_mode:
+            if self.auth_manager.server_approved and self.auth_manager.last_ping_ok:
+                dot = "🟢"
+                bg, bd = "#064e3b", "#34d399"
+            elif self.auth_manager.server_approved:
+                dot = "🟡"
+                bg, bd = "#78350f", "#fbbf24"
+            else:
+                dot = "⛔"
+                bg, bd = "#7f1d1d", "#f87171"
+            self.btn_account_server.setText(f"👤 {short_user} [{tier} • {dot}]")
+        else:
+            bg, bd = "#312e81", "#818cf8"
+            self.btn_account_server.setText(f"👤 {short_user} [{tier} • 🛡️]")
+        self.btn_account_server.setStyleSheet(
+            f"background-color: {bg}; color: #fde047; border: 1px solid {bd}; "
+            "border-radius: 6px; padding: 4px 7px; font-size: 11px; font-weight: bold;"
+        )
+        self.btn_account_server.setToolTip(
+            f"Tài khoản: {u.get('fullName', '')} ({email})\n"
+            f"Gói: {sub.get('planName', tier)} ({self.auth_manager.get_remaining_days_text()})\n"
+            f"Server: {self.auth_manager.server_url}\n"
+            f"Trạng thái Ping: {self.auth_manager.last_status_message}\n"
+            "👉 Bấm để xem License Key, cấu hình URL Server hoặc Đăng xuất!"
+        )
+
+    def open_account_license_dialog(self):
+        dlg = AccountLicenseDialog(
+            auth_mgr=self.auth_manager,
+            on_force_ping_cb=self._trigger_server_ping,
+            on_logout_cb=self._handle_logout_and_relogin,
+            parent=self,
+        )
+        dlg.exec()
+        self._refresh_account_server_pill()
+
+    def _handle_logout_and_relogin(self, keep_server_url: str = None):
+        if self.auto_trading_enabled:
+            self.auto_trading_enabled = False
+            self.config.auto_trade_enabled = False
+            self.config.save()
+            self._sync_auto_trade_button_ui()
+        self.auth_manager.logout()
+        if keep_server_url:
+            self.auth_manager.server_url = self.auth_manager.normalize_server_url(keep_server_url)
+            self.auth_manager.save_state_to_disk()
+        self.engine.server_access_approved = False
+        self._refresh_account_server_pill()
+
+        login_dlg = LoginGateDialog(self.auth_manager, parent=self)
+        if login_dlg.exec() == QDialog.Accepted:
+            self._apply_auth_entitlements_to_engine()
+            self._refresh_account_server_pill()
+            self._trigger_server_ping()
+            self.append_log(f"🔐 Đã đăng nhập tài khoản: {self.auth_manager.user.get('email', '')} ({self.auth_manager.server_url})")
+        else:
+            self.close()
+
+    def _trigger_server_ping(self, manual_notify: bool = False):
+        if self._ping_worker is not None and self._ping_worker.isRunning():
+            return
+        self._manual_ping_notify = bool(manual_notify)
+        mt5_sum = self.engine.get_account_summary() if self.engine.connected else None
+        pos_list = list(self._last_positions_cache) if self.engine.connected else None
+        self._ping_worker = ServerPingWorker(
+            auth_mgr=self.auth_manager,
+            mt5_summary=mt5_sum,
+            open_positions=pos_list,
+        )
+        self._ping_worker.finished_signal.connect(self._on_server_ping_finished)
+        self._ping_worker.start()
+
+    def _on_server_ping_finished(self, res: dict):
+        if not isinstance(res, dict):
+            return
+        approved = bool(res.get("approved", False))
+        msg = str(res.get("message", ""))
+        self.engine.server_access_approved = approved
+        self.engine.server_deny_reason = "" if approved else msg
+        self._apply_auth_entitlements_to_engine()
+        self.engine.server_access_approved = approved
+        self._refresh_account_server_pill()
+
+        if approved:
+            if self._manual_ping_notify:
+                self._manual_ping_notify = False
+                QMessageBox.information(
+                    self,
+                    "Đồng Bộ Server Thành Công",
+                    f"✅ Ping xác thực Server thành công!\n\n• Máy chủ: {self.auth_manager.server_url}\n• Trạng thái: {msg}",
+                )
+            return
+
+        # SERVER TỪ CHỐI -> NGẮT AUTO TRADE NGAY LẬP TỨC & KHÓA CỔNG ĐĂNG NHẬP!
+        self._manual_ping_notify = False
+        if self.auto_trading_enabled:
+            self.auto_trading_enabled = False
+            self.config.auto_trade_enabled = False
+            self.config.save()
+            self._sync_auto_trade_button_ui()
+        self.append_log(f"⛔ [SERVER TỪ CHỐI CẤP PHÉP] Đã tạm khóa Auto-Trade: {msg}")
+
+        if self._auth_lock_dialog_open:
+            return
+        self._auth_lock_dialog_open = True
+        try:
+            lock_dlg = LoginGateDialog(self.auth_manager, parent=self, lock_reason=msg)
+            if lock_dlg.exec() == QDialog.Accepted:
+                self._apply_auth_entitlements_to_engine()
+                self._refresh_account_server_pill()
+                self._trigger_server_ping()
+                self.append_log("✅ Đã xác thực lại với Server thành công — Khôi phục quyền sử dụng!")
+            else:
+                self.close()
+        finally:
+            self._auth_lock_dialog_open = False
+
+    def closeEvent(self, event):
+        for timer_attr in ("scan_timer", "heartbeat_timer", "_bt_debounce_timer", "server_ping_timer"):
+            tm = getattr(self, timer_attr, None)
+            if tm is not None and tm.isActive():
+                tm.stop()
+        self._pending_bt_request = None
+        if self._bt_worker is not None and self._bt_worker.isRunning():
+            try:
+                self._bt_worker.progress_signal.disconnect()
+                self._bt_worker.finished_signal.disconnect()
+                self._bt_worker.error_signal.disconnect()
+            except Exception:
+                pass
+            if not self._bt_worker.wait(800):
+                self._bt_worker.terminate()
+                self._bt_worker.wait(500)
+        super().closeEvent(event)

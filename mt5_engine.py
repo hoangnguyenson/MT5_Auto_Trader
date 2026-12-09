@@ -2,13 +2,19 @@ import datetime
 import json
 import math
 import os
+import sys
 import time
 from typing import Dict, List, Optional, Tuple, Callable
 import pandas as pd
 import numpy as np
 
-AUDIT_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_trading_audit.log")
-HWM_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "account_hwm_state.json")
+_MT5_BASE_DIR = (
+    os.path.dirname(os.path.abspath(sys.executable))
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
+AUDIT_LOG_FILE = os.path.join(_MT5_BASE_DIR, "live_trading_audit.log")
+HWM_STATE_FILE = os.path.join(_MT5_BASE_DIR, "account_hwm_state.json")
 
 
 def get_usd_directional_bias(symbol: str, direction: str) -> int:
@@ -34,7 +40,15 @@ try:
 except ImportError:
     MT5_AVAILABLE = False
 
-from config import BotConfig, HIGH_FREQ_METHODS, get_instrument_spec, normalize_canonical_symbol
+from config import (
+    BotConfig,
+    HIGH_FREQ_METHODS,
+    PROP_FIRM_PROFILES,
+    detect_broker_or_prop_firm,
+    infer_prop_package_capital,
+    get_instrument_spec,
+    normalize_canonical_symbol,
+)
 from indicators import (
     analyze_multi_timeframe,
     get_pip_size,
@@ -91,6 +105,11 @@ class MT5TradingEngine:
         self._load_hwm_state()
         self.current_day: Optional[datetime.date] = None
         self.daily_locked: bool = False
+        self.prop_target_locked: bool = False
+        self.prop_overall_locked: bool = False
+        self.prop_consistency_locked_day: Optional[datetime.date] = None
+        self.detected_institution: Dict = {}
+        self.last_detected_signature: str = ""
         self.ai_engine = AISelfLearningEngine()
         self.news_guard = NewsAndShockGuard(
             pre_news_minutes=getattr(config, "news_pause_before_mins", 30),
@@ -112,6 +131,10 @@ class MT5TradingEngine:
         self.last_scan_ts: float = 0.0
         self.last_heartbeat_log_ts: float = 0.0
         self.last_sync_time_str: str = "Chưa đồng bộ"
+        self.server_access_approved: bool = True
+        self.server_deny_reason: str = ""
+        self.entitlement_allow_real: bool = True
+        self.entitlement_max_lot: Optional[float] = None
 
     def log(self, msg: str):
         now_dt = datetime.datetime.now()
@@ -156,22 +179,42 @@ class MT5TradingEngine:
         if not MT5_AVAILABLE:
             return False, "Chưa cài đặt thư viện MetaTrader5."
 
-        init_kwargs = {}
-        exness_default_path = r"C:\Program Files\MetaTrader 5 EXNESS\terminal64.exe"
-        if self.config.mt5_Path and self.config.mt5_Path.strip():
-            init_kwargs["path"] = self.config.mt5_Path.strip()
-        elif os.path.exists(exness_default_path):
-            init_kwargs["path"] = exness_default_path
+        def _try_init(extra_kw: dict) -> bool:
+            if self.config.mt5_login > 0 and self.config.mt5_password and self.config.mt5_server:
+                return bool(
+                    mt5.initialize(
+                        login=int(self.config.mt5_login),
+                        password=self.config.mt5_password.strip(),
+                        server=self.config.mt5_server.strip(),
+                        **extra_kw,
+                    )
+                )
+            return bool(mt5.initialize(**extra_kw))
 
-        if self.config.mt5_login > 0 and self.config.mt5_password and self.config.mt5_server:
-            ok = mt5.initialize(
-                login=int(self.config.mt5_login),
-                password=self.config.mt5_password.strip(),
-                server=self.config.mt5_server.strip(),
-                **init_kwargs,
-            )
-        else:
-            ok = mt5.initialize(**init_kwargs)
+        user_path = (self.config.mt5_Path or self.config.mt5_terminal_path or "").strip()
+        ok = False
+        if user_path and os.path.exists(user_path):
+            ok = _try_init({"path": user_path})
+
+        # Ưu tiên kết nối trực tiếp vào bất kỳ phần mềm MT5 nào đang mở sẵn trên màn hình (Quỹ FTMO, The5ers, FundedNext, IC Markets, Exness...)
+        if not ok:
+            ok = _try_init({})
+
+        # Nếu chưa có MT5 nào mở sẵn, tự động tìm các đường dẫn cài đặt Quỹ / Sàn phổ biến trên Windows
+        if not ok:
+            fallback_paths = [
+                r"C:\Program Files\FTMO MetaTrader 5\terminal64.exe",
+                r"C:\Program Files\Five Percent Online MetaTrader 5\terminal64.exe",
+                r"C:\Program Files\FundedNext MT5 Terminal\terminal64.exe",
+                r"C:\Program Files\MetaTrader 5 EXNESS\terminal64.exe",
+                r"C:\Program Files\MetaTrader 5 IC Markets (SC)\terminal64.exe",
+                r"C:\Program Files\MetaTrader 5\terminal64.exe",
+            ]
+            for fp in fallback_paths:
+                if os.path.exists(fp):
+                    if _try_init({"path": fp}):
+                        ok = True
+                        break
 
         if not ok:
             err = mt5.last_error()
@@ -226,6 +269,79 @@ class MT5TradingEngine:
             mt5.shutdown()
         self.connected = False
         self.log("🔌 Đã ngắt kết nối MetaTrader 5.")
+
+    def detect_and_apply_mt5_institution(self, acc=None, term=None, force_reapply: bool = False) -> Dict:
+        """
+        Tự động nhận diện MT5 đang mở thuộc Quỹ Prop Firm nào (FTMO, The5ers, FundedNext, FundingPips, E8, ACG, Maven...)
+        hoặc Sàn Cá Nhân nào (Exness, IC Markets, Pepperstone, Vantage, XM...) và tự động kích hoạt bộ Luật Bảo Vệ tương ứng!
+        """
+        acc_obj = acc if (acc is not None) else (mt5.account_info() if (MT5_AVAILABLE and self.connected) else None)
+        term_obj = term if (term is not None) else (mt5.terminal_info() if (MT5_AVAILABLE and self.connected) else None)
+
+        srv = str(getattr(acc_obj, "server", "") or self.config.mt5_server or "")
+        comp = " ".join(
+            str(x or "")
+            for x in (getattr(acc_obj, "company", ""), getattr(term_obj, "company", ""), getattr(term_obj, "name", ""))
+        ).strip()
+        acc_name = str(getattr(acc_obj, "name", "") or "")
+        t_path = str(getattr(term_obj, "path", "") or self.config.mt5_Path or self.config.mt5_terminal_path or "")
+
+        det = detect_broker_or_prop_firm(
+            server=srv,
+            company=comp,
+            account_name=acc_name,
+            terminal_path=t_path,
+        )
+        self.detected_institution = det
+        if srv or comp or t_path:
+            self.config.detected_broker_name = det["display_title"]
+
+        login_id = int(getattr(acc_obj, "login", 0) or 0)
+        sig = f"{login_id}|{srv}|{self.config.prop_firm_profile}"
+        mode_sel = str(getattr(self.config, "prop_firm_profile", "AUTO_DETECT") or "AUTO_DETECT").upper()
+
+        if (sig != self.last_detected_signature or force_reapply) and acc_obj is not None:
+            self.last_detected_signature = sig
+            bal = float(getattr(acc_obj, "balance", 0.0) or self.config.initial_capital)
+            cur = str(getattr(acc_obj, "currency", "USD") or "USD")
+            if mode_sel == "AUTO_DETECT":
+                self.config.apply_prop_firm_profile(
+                    det["profile_key"],
+                    live_balance=bal,
+                    account_currency=cur,
+                    detected_title=det["display_title"],
+                )
+                self.config.prop_firm_profile = "AUTO_DETECT"
+                self.config.save()
+                self.account_or_capital_changed_flag = True
+                if det["is_prop_firm"]:
+                    self.log(
+                        f"🏛️🛡️ [TỰ ĐỘNG NHẬN DIỆN QUỸ PROP FIRM: {det['display_title']}]\n"
+                        f"   • Đã kích hoạt Luật Bảo Vệ Quỹ (Gói gốc ${self.config.prop_base_capital:,.0f} • Kiểu {self.config.prop_dd_type} DD)\n"
+                        f"   • Phanh Lỗ Ngày: {self.config.max_daily_dd_pct:.1f}% (Trần Quỹ {self.config.prop_firm_daily_limit_pct:.1f}%) | "
+                        f"Phanh Lỗ Tổng: {self.config.max_total_dd_pct:.1f}% (Trần Quỹ {self.config.prop_firm_total_limit_pct:.1f}%)\n"
+                        f"   • Rủi ro/lệnh: {self.config.risk_per_trade_pct:.2f}% (Tổng mở <= {self.config.prop_max_open_risk_pct:.1f}%) | "
+                        f"Khóa Tin Đỏ ±{self.config.news_pause_before_mins}p | Giữ tối thiểu {self.config.prop_min_hold_sec}s"
+                    )
+                else:
+                    self.log(
+                        f"🟢 [TỰ ĐỘNG NHẬN DIỆN SÀN CÁ NHÂN: {det['display_title']}] ➔ "
+                        f"Chế độ Lãi Kép Tự Do & Gồng Trọn TP (BE +{self.config.breakeven_trigger_r}R, Trailing +{self.config.trailing_trigger_r}R)."
+                    )
+            elif mode_sel != "PROP_CUSTOM" and force_reapply:
+                self.config.apply_prop_firm_profile(
+                    mode_sel,
+                    live_balance=bal,
+                    account_currency=cur,
+                    detected_title=det["display_title"],
+                )
+                self.config.prop_firm_profile = mode_sel
+                self.config.save()
+                self.account_or_capital_changed_flag = True
+
+        self.news_guard.pre_news_minutes = max(1, int(getattr(self.config, "news_pause_before_mins", 25)))
+        self.news_guard.post_news_minutes = max(1, int(getattr(self.config, "news_pause_after_mins", 25)))
+        return det
 
     def _get_saved_last_login(self) -> int:
         try:
@@ -374,9 +490,13 @@ class MT5TradingEngine:
             self.active_account_server = new_server
             self.balance_deals_seeded_login = 0
             self.current_day = datetime.date.today()
-            self.day_start_equity = new_equity
+            self.day_start_equity = max(float(getattr(acc, "balance", 0.0) or 0.0), new_equity)
             self.daily_locked = False
+            self.prop_target_locked = False
+            self.prop_overall_locked = False
+            self.prop_consistency_locked_day = None
             self._sync_peak_equity_hwm(new_equity, new_login, force_write=True)
+            self.detect_and_apply_mt5_institution(acc)
 
             if switched_live or switched_offline:
                 self.open_context_cache.clear()
@@ -390,29 +510,32 @@ class MT5TradingEngine:
                 mode_lbl = (
                     "REAL (TIỀN THẬT)"
                     if getattr(acc, "trade_mode", -1) == getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2)
-                    else "DEMO/TRIAL"
+                    else "DEMO/TRIAL/QUỸ"
                 )
                 self.log(
                     f"🔄 PHÁT HIỆN CHUYỂN TÀI KHOẢN MT5: #{prev_login} ➔ #{new_login} ({new_server} | {mode_lbl} | {acc.balance:,.2f} {acc.currency}) "
-                    f"— Tự động đặt lại mốc ngày, đỉnh HWM, ánh xạ mã sàn & chọn chiến thuật theo vốn mới!"
+                    f"— Tự động nhận diện [{self.config.detected_broker_name}], đặt lại mốc ngày, đỉnh HWM & đồng bộ luật bảo vệ!"
                 )
                 self.sync_capital_and_strategy(
                     acc,
-                    force_adapt=True,
+                    force_adapt=not bool(self.config.is_prop_firm_account),
                     reason=f"Đổi sang TK #{new_login} ({mode_lbl} — {acc.balance:,.2f} {acc.currency})",
                 )
             elif initial_connect or first_bind:
                 self._resolve_symbols()
-                self.log(f"📅 Mốc vốn đầu ngày mới (#{new_login}): {self.day_start_equity:.2f}$")
+                self.log(f"📅 Mốc vốn đầu ngày mới (#{new_login} • {self.config.detected_broker_name}): {self.day_start_equity:.2f}$")
                 self.sync_capital_and_strategy(acc, force_adapt=False)
 
-    def _update_daily_anchor(self, current_equity: float):
+    def _update_daily_anchor(self, current_equity: float, current_balance: float = 0.0):
         today = datetime.date.today()
         if self.current_day != today or self.day_start_equity <= 0:
             self.current_day = today
-            self.day_start_equity = current_equity
+            # Chuẩn Quỹ Quốc Tế (FTMO / The5ers / FundedNext / FundingPips): Neo đầu ngày lấy MAX(Balance, Equity)
+            # để bảo vệ tuyệt đối cả 2 công thức tính Daily Loss theo Balance lẫn theo Equity!
+            self.day_start_equity = max(float(current_balance or 0.0), float(current_equity or 0.0))
             self.daily_locked = False
-            self.log(f"📅 Mốc vốn đầu ngày mới: {self.day_start_equity:.2f}$")
+            self.prop_consistency_locked_day = None
+            self.log(f"📅 Mốc vốn đầu ngày mới (Max Balance/Equity chuẩn Quỹ): {self.day_start_equity:.2f}$")
 
     def _resolve_symbols(self):
         """Tự động nhận diện hậu tố & tên chuẩn của mọi cặp Forex, Vàng, Chỉ Số (NAS100➔USTECm, US500➔US500m), Dầu, Crypto"""
@@ -478,20 +601,46 @@ class MT5TradingEngine:
         algo_ready, _ = self._check_algo_trading(acc, term)
 
         self._handle_account_switch_if_needed(acc)
+        self.detect_and_apply_mt5_institution(acc, term)
         self._check_deposit_or_withdrawal(acc)
-        self._update_daily_anchor(acc.equity)
+        self._update_daily_anchor(acc.equity, acc.balance)
         self.sync_capital_and_strategy(acc, force_adapt=False)
+        self._sync_peak_equity_hwm(acc.equity, acc.login)
+
         daily_pnl = acc.equity - self.day_start_equity
         daily_dd_pct = 0.0
         if self.day_start_equity > 0 and daily_pnl < 0:
             daily_dd_pct = abs(daily_pnl) / self.day_start_equity * 100.0
 
+        is_prop = bool(getattr(self.config, "is_prop_firm_account", False))
+        base_cap = (
+            float(self.config.prop_base_capital)
+            if (is_prop and float(getattr(self.config, "prop_base_capital", 0.0) or 0.0) > 0)
+            else float(self.config.initial_capital or acc.balance)
+        )
+        dd_type = str(getattr(self.config, "prop_dd_type", "STATIC") or "STATIC").upper()
+        ref_overall_anchor = max(base_cap, float(self.peak_equity)) if (is_prop and dd_type == "TRAILING") else base_cap
+        overall_dd_pct = (
+            ((ref_overall_anchor - acc.equity) / ref_overall_anchor * 100.0)
+            if (ref_overall_anchor > 0 and acc.equity < ref_overall_anchor)
+            else 0.0
+        )
+        target_progress_pct = ((acc.equity - base_cap) / base_cap * 100.0) if base_cap > 0 else 0.0
+        daily_gain_pct = ((acc.equity - self.day_start_equity) / base_cap * 100.0) if (base_cap > 0 and daily_pnl > 0) else 0.0
+
         return {
             "login": acc.login,
             "server": acc.server,
+            "trade_mode": int(getattr(acc, "trade_mode", 2)),
+            "company": str(getattr(acc, "company", "") or ""),
+            "detected_broker": self.config.detected_broker_name,
+            "is_prop_firm": is_prop,
+            "prop_dd_type": dd_type,
+            "prop_base_capital": base_cap,
             "balance": acc.balance,
             "equity": acc.equity,
             "profit": acc.profit,
+            "today_profit": round(float(daily_pnl), 2),
             "margin_free": acc.margin_free,
             "currency": acc.currency,
             "trade_expert": acc.trade_expert,
@@ -501,6 +650,9 @@ class MT5TradingEngine:
             "day_start_equity": self.day_start_equity,
             "daily_pnl": daily_pnl,
             "daily_dd_pct": round(daily_dd_pct, 2),
+            "daily_gain_pct": round(daily_gain_pct, 2),
+            "overall_dd_pct": round(overall_dd_pct, 2),
+            "target_progress_pct": round(target_progress_pct, 2),
             "daily_locked": self.daily_locked,
         }
 
@@ -673,32 +825,89 @@ class MT5TradingEngine:
         return max(180, int(self.config.cooldown_minutes * 60))
 
     def check_safety_guards(self) -> Tuple[bool, str]:
-        """Kiểm tra khóa bảo vệ Drawdown ngày và Drawdown tổng (Lãi kép chạy liên tục không giới hạn mục tiêu cuối)"""
+        """
+        Hệ thống Cầu Chì Bảo Vệ Vốn 5 Tầng cho cả Tài Khoản Cá Nhân & Tài Khoản Trade Quỹ (Prop Firm):
+        1. Phanh Lỗ Ngày Sớm (Daily Drawdown Brake) trước vạch đỏ của Quỹ.
+        2. Phanh Lỗ Tổng Static / Trailing HWM (Overall Drawdown Brake).
+        3. Tự động chốt & khóa bảo toàn kết quả khi đạt đủ Mục Tiêu Pass Quỹ (Profit Target Lock).
+        4. Khóa trần Lợi Nhuận Ngày theo Luật Nhất Quán (Consistency Rule Cap).
+        5. Tự động tất toán trước giờ nghỉ Cuối Tuần Thứ Sáu (Weekend Holding Shield).
+        """
         summary = self.get_account_summary()
         if not summary:
             return False, "Chưa có dữ liệu tài khoản"
 
-        equity = summary["equity"]
+        self.news_guard.pre_news_minutes = max(1, int(getattr(self.config, "news_pause_before_mins", 25)))
+        self.news_guard.post_news_minutes = max(1, int(getattr(self.config, "news_pause_after_mins", 25)))
+
+        equity = float(summary["equity"])
+        is_prop = bool(summary.get("is_prop_firm", False))
         self._sync_peak_equity_hwm(equity, summary.get("login", 0))
 
-        # 1. Kiểm tra lỗ tối đa trong ngày (Bảo vệ tài khoản Lãi Kép)
+        # 1. Phanh Lỗ Ngày (Daily Drawdown Hard-Shield)
         if summary["daily_dd_pct"] >= self.config.max_daily_dd_pct:
             if not self.daily_locked:
                 self.daily_locked = True
+                firm_note = f" / Trần Quỹ {self.config.prop_firm_daily_limit_pct:.1f}%" if is_prop else ""
                 self.log(
-                    f"🛑 CẦU CHÌ BẢO VỆ NGÀY KÍCH HOẠT: Mức sụt giảm hôm nay đạt {summary['daily_dd_pct']:.2f}% "
-                    f"(Giới hạn: {self.config.max_daily_dd_pct}%). Ngừng giao dịch hết hôm nay!"
+                    f"🛑 CẦU CHÌ LỖ NGÀY KÍCH HOẠT: Hôm nay sụt giảm {summary['daily_dd_pct']:.2f}% "
+                    f"(Phanh Bot: {self.config.max_daily_dd_pct:.1f}%{firm_note}). Đóng lệnh bảo vệ tài khoản & nghỉ hết hôm nay!"
                 )
-                if self.config.close_all_on_daily_dd:
-                    self.close_all_positions("Chạm ngưỡng bảo vệ Daily Drawdown")
-            return False, f"Đang khóa bảo vệ lỗ ngày ({summary['daily_dd_pct']:.2f}%)"
+                if self.config.close_all_on_daily_dd or is_prop:
+                    self.close_all_positions("Chạm phanh bảo vệ Daily Drawdown")
+            return False, f"Đang khóa bảo vệ lỗ ngày ({summary['daily_dd_pct']:.2f}% / {self.config.max_daily_dd_pct:.1f}%)"
 
-        # 2. Kiểm tra lỗ tối đa tổng vốn ban đầu
-        total_dd_pct = 0.0
-        if equity < self.config.initial_capital and self.config.initial_capital > 0:
-            total_dd_pct = (self.config.initial_capital - equity) / self.config.initial_capital * 100.0
+        # 2. Phanh Lỗ Tổng Static hoặc Trailing HWM (Overall Drawdown Hard-Shield)
+        total_dd_pct = float(summary.get("overall_dd_pct", 0.0))
         if total_dd_pct >= self.config.max_total_dd_pct:
-            return False, f"Chạm ngưỡng bảo vệ tổng vốn ({total_dd_pct:.1f}%)"
+            if not self.prop_overall_locked:
+                self.prop_overall_locked = True
+                firm_tot_note = f" / Trần Quỹ {self.config.prop_firm_total_limit_pct:.1f}% ({self.config.prop_dd_type})" if is_prop else ""
+                self.log(
+                    f"🛑🚨 PHANH TỔNG VỐN KÍCH HOẠT: Sụt giảm tổng {total_dd_pct:.2f}% "
+                    f"(Phanh Bot: {self.config.max_total_dd_pct:.1f}%{firm_tot_note}) ➔ Đóng khẩn cấp toàn bộ lệnh để cứu tài khoản!"
+                )
+                self.close_all_positions("Chạm phanh bảo vệ Overall Drawdown")
+            return False, f"Chạm phanh bảo vệ tổng vốn ({total_dd_pct:.2f}% / {self.config.max_total_dd_pct:.1f}%)"
+        else:
+            self.prop_overall_locked = False
+
+        # 3. Các Luật Đặc Thù Khi Trade Quỹ (Prop Firm Mode)
+        if is_prop:
+            tgt_pct = float(getattr(self.config, "prop_profit_target_pct", 0.0) or 0.0)
+            prog_pct = float(summary.get("target_progress_pct", 0.0))
+            if tgt_pct > 0.0 and bool(getattr(self.config, "prop_lock_on_target", True)) and prog_pct >= tgt_pct:
+                if not self.prop_target_locked:
+                    self.prop_target_locked = True
+                    self.log(
+                        f"🎉🏆 [CHÚC MỪNG ĐẠT MỤC TIÊU PASS QUỸ!] Equity hiện đạt +{prog_pct:.2f}% >= Target +{tgt_pct:.2f}% "
+                        f"(${equity:,.2f} / Gói ${summary['prop_base_capital']:,.0f}) ➔ Tự động tất toán lệnh & khóa bảo toàn kết quả Pass Quỹ!"
+                    )
+                    self.close_all_positions(f"Đạt đủ Target Pass Quỹ +{tgt_pct:.1f}%")
+                return False, f"🏆 Đã đạt đủ Target Pass Quỹ (+{prog_pct:.2f}% / +{tgt_pct:.1f}%) — Đang khóa bảo toàn!"
+            elif tgt_pct <= 0.0 or prog_pct < tgt_pct * 0.98:
+                self.prop_target_locked = False
+
+            cons_cap = float(getattr(self.config, "prop_consistency_max_day_pct", 0.0) or 0.0)
+            day_gain = float(summary.get("daily_gain_pct", 0.0))
+            today_d = datetime.date.today()
+            if cons_cap > 0.0 and day_gain >= cons_cap:
+                if self.prop_consistency_locked_day != today_d:
+                    self.prop_consistency_locked_day = today_d
+                    self.log(
+                        f"⚖️🛡️ [LUẬT CONSISTENCY QUỸ] Lợi nhuận hôm nay đạt +{day_gain:.2f}% (Trần Consistency ngày: +{cons_cap:.2f}%) "
+                        f"➔ Đóng lệnh nổi & ngừng mở lệnh mới hết hôm nay để không vi phạm tỷ lệ nhất quán!"
+                    )
+                    self.close_all_positions("Bảo vệ trần lợi nhuận ngày Consistency Rule")
+                return False, f"⚖️ Đạt trần Consistency hôm nay (+{day_gain:.2f}% / +{cons_cap:.2f}%)"
+
+            if bool(getattr(self.config, "prop_no_weekend_hold", False)):
+                now_u = datetime.datetime.utcnow()
+                if now_u.weekday() == 4 and (now_u.hour > 20 or (now_u.hour == 20 and now_u.minute >= 10)):
+                    self.close_all_positions("Luật Quỹ cấm giữ lệnh qua Cuối Tuần (Thứ 6)")
+                    return False, "🕒 Khóa Cuối Tuần (Luật Quỹ không giữ lệnh qua Thứ 7 - CN)"
+                if now_u.weekday() == 4 and now_u.hour >= 19:
+                    return False, "🕒 Khóa mở lệnh mới tối Thứ 6 (Chuẩn bị đóng phiên tuần của Quỹ)"
 
         return True, "An toàn"
 
@@ -736,6 +945,18 @@ class MT5TradingEngine:
         2. Tự động co giãn Lot nếu Margin thực tế không đủ (tránh lỗi No Money 10019 khi mở nhiều lệnh đồng thời).
         3. Tự động thử lần lượt các chế độ khớp lệnh (FOK ➔ IOC ➔ RETURN) để đảm bảo lệnh vào mượt 100%.
         """
+        if not self.server_access_approved:
+            self.log(f"⛔ [SERVER KHÓA] Chưa có sự đồng ý từ Server License: {self.server_deny_reason or 'Vui lòng xác thực lại!'}")
+            return False
+
+        acc_chk = mt5.account_info()
+        if acc_chk and not self.entitlement_allow_real:
+            srv_up = str(getattr(acc_chk, "server", "") or "").upper()
+            is_demo_acc = (int(getattr(acc_chk, "trade_mode", 2)) == 0) or any(k in srv_up for k in ("DEMO", "TRIAL", "PRACTICE"))
+            if not is_demo_acc:
+                self.log("⛔ [GIỚI HẠN GÓI FREE] Gói bản quyền hiện tại chỉ hỗ trợ MT5 Demo — Vui lòng nâng cấp BASIC/PRO trên Web để đánh Real!")
+                return False
+
         base_sym = sig.symbol.strip().upper()
         canon_sym = normalize_canonical_symbol(base_sym)
         configured_canons = {normalize_canonical_symbol(s) for s in self.config.symbols}
@@ -762,7 +983,45 @@ class MT5TradingEngine:
         max_lot = sym_info.volume_max if sym_info.volume_max > 0 else 50.0
 
         raw_lot = lot_override if (lot_override is not None and lot_override > 0) else self.calculate_compounding_lot(broker_sym, sig.sl_pips)
+        if self.entitlement_max_lot is not None and float(self.entitlement_max_lot) > 0:
+            raw_lot = min(float(raw_lot), float(self.entitlement_max_lot))
         lot = max(min_lot, min(max_lot, round(round(raw_lot / step) * step, 2)))
+
+        # Luật Bảo Vệ Quỹ Prop Firm: Giới hạn Tổng Rủi Ro SL Đang Mở Cùng Lúc (Max Simultaneous Open Risk Cap)
+        if bool(getattr(self.config, "is_prop_firm_account", False)):
+            max_open_risk_pct = float(getattr(self.config, "prop_max_open_risk_pct", 1.5) or 1.5)
+            base_cap_p = float(getattr(self.config, "prop_base_capital", 0.0) or self.config.initial_capital)
+            if max_open_risk_pct > 0 and base_cap_p > 0:
+                max_budget_usd = base_cap_p * (max_open_risk_pct / 100.0)
+                cur_open_risk_usd = 0.0
+                for op in (mt5.positions_get() or []):
+                    op_buy = op.type == mt5.POSITION_TYPE_BUY
+                    if op.sl <= 0:
+                        continue
+                    if (op_buy and op.sl >= op.price_open) or ((not op_buy) and op.sl <= op.price_open):
+                        continue  # Lệnh đã khóa Hòa Vốn BE+ không còn rủi ro âm vốn
+                    op_si = mt5.symbol_info(op.symbol)
+                    if op_si and op_si.trade_tick_size > 0 and op_si.trade_tick_value > 0:
+                        cur_open_risk_usd += (abs(op.price_open - op.sl) / op_si.trade_tick_size) * op_si.trade_tick_value * float(op.volume)
+                loss_per_1lot = (
+                    ((sig.sl_pips * pip_size) / sym_info.trade_tick_size) * sym_info.trade_tick_value
+                    if (sym_info.trade_tick_size > 0 and sym_info.trade_tick_value > 0)
+                    else (sig.sl_pips * float(get_instrument_spec(canon_sym).get("pip_val_per_lot", 10.0)))
+                )
+                rem_budget_usd = max_budget_usd - cur_open_risk_usd
+                if rem_budget_usd < loss_per_1lot * min_lot * 0.85:
+                    self.log(
+                        f"🛡️ [LUẬT QUỸ — TRẦN RỦI RO MỞ] Đang có ${cur_open_risk_usd:.2f} rủi ro mở / Trần ${max_budget_usd:.2f} ({max_open_risk_pct:.1f}%) "
+                        f"➔ Tạm bỏ qua {broker_sym} cho đến khi lệnh cũ kéo BE!"
+                    )
+                    return False
+                allowed_lot = max(min_lot, round(math.floor((rem_budget_usd / max(loss_per_1lot, 0.01)) / step) * step, 2))
+                if allowed_lot < lot:
+                    self.log(
+                        f"🛡️ [LUẬT QUỸ — CO LOT AN TOÀN] Co khối lượng {broker_sym} từ {lot:.2f} ➔ {allowed_lot:.2f} lot "
+                        f"để tổng rủi ro mở không vượt {max_open_risk_pct:.1f}% vốn Quỹ!"
+                    )
+                    lot = allowed_lot
 
         # Đảm bảo khoảng cách SL/TP tối thiểu lớn hơn Stops Level quy định của sàn Exness
         min_broker_dist = max(
@@ -894,6 +1153,8 @@ class MT5TradingEngine:
 
     def send_test_order_mt5(self) -> Tuple[bool, str]:
         """Bắn 1 lệnh Test 0.01 lot CHỈ TRÊN CÁC CẶP TIỀN ĐÃ CẤU HÌNH (không tự ý đánh BTCUSDm nếu không có trong danh mục)"""
+        if not self.server_access_approved:
+            return False, f"Server chưa cấp phép hoạt động: {self.server_deny_reason or 'Vui lòng đăng nhập lại!'}"
         if not self.connected:
             return False, "Chưa kết nối MT5."
 
@@ -2959,8 +3220,20 @@ class MT5TradingEngine:
             if is_already_be:
                 status_tag = "🛡️ Đã khóa Hòa Vốn+"
 
+            # Luật Quỹ Chống Tick-Scalping (VD: Alpha Capital / FundingPips yêu cầu giữ lệnh có lãi >= 60s–140s):
+            min_hold_req = int(getattr(self.config, "prop_min_hold_sec", 0) or 0) if getattr(self.config, "is_prop_firm_account", False) else 0
+            can_lock_profit_sl = True
+            if min_hold_req > 0 and r_multiple > 0:
+                pos_tick = mt5.symbol_info_tick(pos.symbol)
+                srv_now_ts = int(getattr(pos_tick, "time", 0) or 0)
+                pos_open_ts = int(getattr(pos, "time", 0) or 0)
+                if srv_now_ts > 0 and pos_open_ts > 0 and 0 <= (srv_now_ts - pos_open_ts) < min_hold_req:
+                    can_lock_profit_sl = False
+                    rem_hold = min_hold_req - (srv_now_ts - pos_open_ts)
+                    status_tag = f"⏳ Chờ đủ {min_hold_req}s Luật Quỹ (còn {rem_hold}s)"
+
             # 0. Lá Chắn Bảo Toàn Vốn Trước Giờ Ra Tin Đỏ (Pre-News Break-Even Shield)
-            if getattr(self.config, "use_news_filter", True) and not is_already_be:
+            if can_lock_profit_sl and getattr(self.config, "use_news_filter", True) and not is_already_be:
                 news_blocked, news_msg, _ = self.news_guard.check_live_calendar_news(pos.symbol)
                 if news_blocked and r_multiple >= 0.35:
                     if self._modify_position_sl(pos, be_sl, pos.tp):
@@ -2988,7 +3261,7 @@ class MT5TradingEngine:
                     pass
 
             # 1. Dời SL Hòa Vốn Chuẩn (>= +0.85R) HOẶC Phòng Thủ Sớm (>= +0.68R khi chart suy yếu thật sự, chống cắt non +0.25R)
-            if self.config.use_breakeven and not is_already_be:
+            if can_lock_profit_sl and self.config.use_breakeven and not is_already_be:
                 if r_multiple >= self.config.breakeven_trigger_r:
                     if self._modify_position_sl(pos, be_sl, pos.tp):
                         self.log(
@@ -3023,7 +3296,7 @@ class MT5TradingEngine:
             elif r_multiple >= 1.05 or (mfe_seen >= 1.12 and r_multiple >= 0.62):
                 ratchet_target_r = 0.50
 
-            if ratchet_target_r > 0.0:
+            if can_lock_profit_sl and ratchet_target_r > 0.0:
                 ratchet_pips = round(initial_sl_pips * ratchet_target_r, 1)
                 last_mod_r = self.last_sl_modify_time.get(pos.ticket, 0.0)
                 if (time.time() - last_mod_r) >= 8.0:
@@ -3288,14 +3561,17 @@ class MT5TradingEngine:
             sens_mode = str(getattr(self.config, "sensitivity_mode", "BALANCED_SNIPER")).upper()
             tf_pref = str(getattr(self.config, "backtest_tf_mode", "AUTO")).upper()
 
-            if sens_mode == "ACTIVE_WAVE" and tf_pref in ("AUTO", "M5"):
+            if tf_pref in ("M1", "M5", "M15", "H1"):
+                if live_cap < 150.0 and tf_pref == "M1":
+                    live_entry_tf = "M15"
+                else:
+                    live_entry_tf = tf_pref
+            elif sens_mode == "ACTIVE_WAVE":
                 live_entry_tf = "M5"
-            elif live_cap < 150.0 and tf_pref in ("AUTO", "M1"):
-                live_entry_tf = "M15"
-            elif tf_pref in ("M1", "M5", "M15", "H1"):
-                live_entry_tf = tf_pref
+            elif str(getattr(self.config, "entry_timeframe", "M15")).upper() in ("M5", "M15", "H1"):
+                live_entry_tf = str(self.config.entry_timeframe).upper()
             else:
-                live_entry_tf = self.config.entry_timeframe
+                live_entry_tf = "M15"
 
             if sens_mode == "ACTIVE_WAVE":
                 eff_min_score = max(70, int(self.config.min_confluence_score) - 3)
@@ -3304,7 +3580,11 @@ class MT5TradingEngine:
             else:
                 eff_min_score = int(self.config.min_confluence_score)
 
-            live_trend_tf = "M15" if live_entry_tf == "M1" else self.config.trend_timeframe
+            live_trend_tf = (
+                "M15"
+                if live_entry_tf == "M1"
+                else ("H4" if live_entry_tf == "H1" else self.config.trend_timeframe)
+            )
             df_h1 = self.fetch_candles(broker_sym, live_trend_tf, 250)
             df_entry = self.fetch_candles(broker_sym, live_entry_tf, 250)
             if df_h1 is None or df_entry is None:
@@ -3957,12 +4237,19 @@ class MT5TradingEngine:
                     "score": display_score,
                     "direction": sig.direction,
                     "candidate_direction": getattr(sig, "candidate_direction", eval_dir),
+                    "technical_ready": bool(technical_ready),
                     "approved": bool(ai_eval["approved"]),
                     "can_enter": can_enter,
                     "decision_label": decision_label,
                     "est_winrate": est_winrate,
                     "raw_empirical_wr": float(ai_eval.get("raw_empirical_wr", est_winrate)),
                     "neural_winrate": float(ai_eval.get("neural_winrate", est_winrate)),
+                    "ai_confidence": float(ai_eval.get("ai_confidence", est_winrate)),
+                    "ai_risk_mult": float(ai_eval.get("risk_multiplier", 1.0)),
+                    "ai_note": str(ai_eval.get("ai_note", "")),
+                    "sub_method": str(sub_method),
+                    "ai_passed_factors": list(ai_passed),
+                    "ai_failed_factors": list(ai_failed),
                     "winrate_detail": winrate_detail,
                     "sl_pips": sig.sl_pips,
                     "tp_pips": sig.tp_pips,

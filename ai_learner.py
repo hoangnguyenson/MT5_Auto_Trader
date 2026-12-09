@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import math
 import datetime
@@ -21,7 +22,11 @@ except Exception:
     nn = None
     HAS_TORCH = False
 
-BASE_AI_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_AI_DIR = (
+    os.path.dirname(os.path.abspath(sys.executable))
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
 AI_MEMORY_FILE = os.path.join(BASE_AI_DIR, "ai_memory.json")
 AI_LGBM_FILE = os.path.join(BASE_AI_DIR, "ai_lgbm_model.txt")
 AI_TORCH_FILE = os.path.join(BASE_AI_DIR, "ai_pytorch_net.pt")
@@ -299,6 +304,44 @@ class AISelfLearningEngine:
                 pass
         self._reload_deep_models_if_updated()
 
+    @staticmethod
+    def _normalize_lgbm_file_lf(model_path: str) -> Optional[bytes]:
+        """
+        Chuẩn hóa file mô hình LightGBM về chuẩn dòng LF (\n) trước khi truyền vào C++ lib_lightgbm.dll.
+        Ngăn chặn triệt để lỗi crash C++ (0xC0000409) khi Git trên Windows tự chuyển LF -> CRLF làm lệch tree_sizes.
+        """
+        if not os.path.exists(model_path):
+            return None
+        with open(model_path, "rb") as f:
+            raw = f.read()
+        if not raw:
+            return None
+        if b"\r" in raw or b"[bagging_by_query:" in raw:
+            raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            raw = b"\n".join(
+                line for line in raw.split(b"\n") if not line.startswith(b"[bagging_by_query:")
+            )
+            try:
+                with open(model_path, "wb") as wf:
+                    wf.write(raw)
+            except Exception:
+                pass
+        if not raw.startswith(b"tree\n") or b"Tree=0\n" not in raw:
+            return None
+        return raw
+
+    @classmethod
+    def _load_lgbm_booster_safe(cls, model_path: str):
+        if not HAS_LIGHTGBM:
+            return None
+        clean_bytes = cls._normalize_lgbm_file_lf(model_path)
+        if not clean_bytes:
+            return None
+        try:
+            return lgb.Booster(model_file=model_path)
+        except Exception:
+            return lgb.Booster(model_str=clean_bytes.decode("utf-8", errors="replace"))
+
     def _reload_deep_models_if_updated(self):
         """Chỉ nạp lại mô hình LightGBM & PyTorch từ đĩa khi file có cập nhật mới (giữ tốc độ quét < 2ms)"""
         lgb_ok = False
@@ -307,8 +350,10 @@ class AISelfLearningEngine:
             try:
                 mt = os.path.getmtime(AI_LGBM_FILE)
                 if self.lgb_booster is None or mt > self._lgbm_mtime:
-                    self.lgb_booster = lgb.Booster(model_file=AI_LGBM_FILE)
-                    self._lgbm_mtime = mt
+                    loaded_bst = self._load_lgbm_booster_safe(AI_LGBM_FILE)
+                    if loaded_bst is not None:
+                        self.lgb_booster = loaded_bst
+                        self._lgbm_mtime = os.path.getmtime(AI_LGBM_FILE)
                 lgb_ok = self.lgb_booster is not None
             except Exception:
                 lgb_ok = self.lgb_booster is not None
@@ -750,6 +795,7 @@ class AISelfLearningEngine:
                     callbacks=callbacks,
                 )
                 booster.save_model(AI_LGBM_FILE)
+                self._normalize_lgbm_file_lf(AI_LGBM_FILE)
                 self.lgb_booster = booster
                 self._lgbm_mtime = os.path.getmtime(AI_LGBM_FILE)
                 self.state["lgbm_ready"] = True

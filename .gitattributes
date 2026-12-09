@@ -1,0 +1,7 @@
+ai_lgbm_model.txt text eol=lf
+*.py text eol=lf
+*.bat text eol=crlf
+*.pt binary
+*.npz binary
+*.pkl binary
+*.ico binary

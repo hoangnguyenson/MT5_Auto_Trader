@@ -1,7 +1,10 @@
 import os
+import sys
 import math
 import pickle
 import datetime
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import pandas as pd
 import numpy as np
@@ -14,10 +17,15 @@ from indicators import (
     inspect_single_tf_candle_sign,
     compute_ict_b2_context,
 )
-from ai_learner import AISelfLearningEngine
+from ai_learner import AISelfLearningEngine, AI_MEMORY_FILE, AI_LGBM_FILE, AI_TORCH_FILE
 from news_filter import NewsAndShockGuard
 
-CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "market_cache.pkl")
+_BT_BASE_DIR = (
+    os.path.dirname(os.path.abspath(sys.executable))
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
+CACHE_FILE = os.path.join(_BT_BASE_DIR, "market_cache.pkl")
 
 YAHOO_SYMBOL_MAP = {
     "EURUSD": "EURUSD=X",
@@ -74,19 +82,52 @@ from config import STRATEGY_METHODS, HIGH_FREQ_METHODS, get_instrument_spec, nor
 
 _PREPARED_MEM_CACHE: Dict[str, Dict] = {}
 _SETUPS_MEM_CACHE: Dict[tuple, List[Dict]] = {}
+_READONLY_AI_CACHE: Dict[str, object] = {"sig": None, "engine": None}
+_CACHE_IO_LOCK = threading.Lock()
+
+
+def _invalidate_readonly_ai_cache() -> None:
+    _READONLY_AI_CACHE["sig"] = None
+    _READONLY_AI_CACHE["engine"] = None
+
+
+def _get_readonly_ai_engine() -> AISelfLearningEngine:
+    """
+    Tái sử dụng phiên bản AISelfLearningEngine (LightGBM 280 cây + PyTorch 18D) trên RAM
+    cho các lượt dò cấu hình chỉ đọc (save_ai_state=False), tự động nạp lại nếu tệp trên đĩa thay đổi.
+    """
+    sig_parts = []
+    for fp in (AI_MEMORY_FILE, AI_LGBM_FILE, AI_TORCH_FILE):
+        try:
+            st = os.stat(fp)
+            sig_parts.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig_parts.append((0, 0))
+    sig = tuple(sig_parts)
+    cached_eng = _READONLY_AI_CACHE.get("engine")
+    if cached_eng is not None and _READONLY_AI_CACHE.get("sig") == sig:
+        if int(cached_eng.state.get("generation", 0)) >= 1:
+            cached_eng.state["recent_regime_memory"] = {}
+            return cached_eng
+
+    eng = AISelfLearningEngine()
+    eng.state["recent_regime_memory"] = {}
+    if int(eng.state.get("generation", 0)) >= 1:
+        _READONLY_AI_CACHE["sig"] = sig
+        _READONLY_AI_CACHE["engine"] = eng
+    return eng
 
 
 def _try_fetch_from_mt5(symbol: str) -> Optional[Dict[str, pd.DataFrame]]:
-    """Tải nến đa khung M1, M5, M15 và H1 (~3 năm) trực tiếp từ Exness MT5 (Hỗ trợ cả Forex, XAUUSD, NAS100/USTECm, US500m, US30m, BTCUSDm)"""
+    """Tải nến đa khung M1, M5, M15 và H1 (~3 năm) trực tiếp từ MT5 (Hỗ trợ mọi Quỹ Prop Firm & Sàn Exness/ECN)"""
     try:
         import MetaTrader5 as mt5
         acc = mt5.account_info()
         if acc is None:
-            exness_path = r"C:\Program Files\MetaTrader 5 EXNESS\terminal64.exe"
-            if os.path.exists(exness_path):
-                mt5.initialize(path=exness_path)
-            else:
-                mt5.initialize()
+            if not mt5.initialize():
+                exness_path = r"C:\Program Files\MetaTrader 5 EXNESS\terminal64.exe"
+                if os.path.exists(exness_path):
+                    mt5.initialize(path=exness_path)
             acc = mt5.account_info()
         if acc is None:
             return None
@@ -143,68 +184,92 @@ def load_or_fetch_market_data(
     symbols: List[str], force_refresh: bool = False
 ) -> Dict[str, Dict[str, pd.DataFrame]]:
     global _PREPARED_MEM_CACHE, _SETUPS_MEM_CACHE
-    cache = {}
-    if not force_refresh and os.path.exists(CACHE_FILE):
-        try:
-            with open(CACHE_FILE, "rb") as f:
-                cache = pickle.load(f)
-        except Exception:
-            cache = {}
+    with _CACHE_IO_LOCK:
+        cache = {}
+        if not force_refresh and os.path.exists(CACHE_FILE):
+            try:
+                with open(CACHE_FILE, "rb") as f:
+                    cache = pickle.load(f)
+            except Exception:
+                cache = {}
 
-    meta = cache.get("_meta", {})
-    need_mt5_sync = force_refresh or ("MT5" not in str(meta.get("source", "")))
+        meta = cache.get("_meta", {})
+        need_mt5_sync = force_refresh or ("MT5" not in str(meta.get("source", "")))
 
-    updated = False
-    active_source = meta.get("source", "Yahoo Finance API")
+        updated = False
+        active_source = meta.get("source", "Yahoo Finance API (Online)")
+        yahoo_missing: List[str] = []
 
-    for sym in symbols:
-        s = sym.strip().upper()
-        missing = (
-            (s not in cache)
-            or (cache[s].get("m15") is None)
-            or (cache[s].get("h1") is None)
-            or (cache[s].get("m5") is None)
-            or (cache[s].get("m1") is None)
-            or (len(cache[s].get("h1", [])) < 8000)
-        )
-        if need_mt5_sync or missing:
-            mt5_data = _try_fetch_from_mt5(s)
-            if mt5_data is not None:
-                cache[s] = {
-                    "m1": mt5_data.get("m1"),
-                    "m5": mt5_data.get("m5"),
-                    "m15": mt5_data["m15"],
-                    "h1": mt5_data["h1"],
-                }
-                active_source = f"Exness MT5 ({mt5_data['server']} | Đủ Nến M1, M5, M15, H1 - 3 Năm)"
-                updated = True
-                continue
+        for sym in symbols:
+            s = sym.strip().upper()
+            missing = (
+                (s not in cache)
+                or (cache[s].get("m15") is None)
+                or (cache[s].get("h1") is None)
+                or (cache[s].get("m5") is None)
+                or (cache[s].get("m1") is None)
+                or (len(cache[s].get("h1", [])) < 8000)
+            )
+            if need_mt5_sync or missing:
+                mt5_data = _try_fetch_from_mt5(s)
+                if mt5_data is not None:
+                    cache[s] = {
+                        "m1": mt5_data.get("m1"),
+                        "m5": mt5_data.get("m5"),
+                        "m15": mt5_data["m15"],
+                        "h1": mt5_data["h1"],
+                    }
+                    active_source = f"MT5 Live ({mt5_data['server']} | Đủ Nến M1, M5, M15, H1 - 3 Năm)"
+                    updated = True
+                    continue
 
-        if (s not in cache) or (cache[s].get("m15") is None) or force_refresh:
-            m5 = fetch_real_forex_candles(s, "5m", "60d")
-            m15 = fetch_real_forex_candles(s, "15m", "60d")
-            h1 = fetch_real_forex_candles(s, "1h", "2y")
-            if m15 is not None and h1 is not None:
-                cache[s] = {"m1": m5, "m5": m5, "m15": m15, "h1": h1}
-                updated = True
+            if (s not in cache) or (cache[s].get("m15") is None) or force_refresh:
+                yahoo_missing.append(s)
 
-    if updated:
-        _PREPARED_MEM_CACHE.clear()
-        _SETUPS_MEM_CACHE.clear()
-        cache["_meta"] = {
-            "source": active_source,
-            "updated_at": datetime.datetime.now().strftime("%H:%M:%S %d/%m/%Y"),
-        }
-        try:
-            with open(CACHE_FILE, "wb") as f:
-                pickle.dump(cache, f)
-        except Exception:
-            pass
+        if yahoo_missing:
+            def _fetch_sym_pack(sym_code: str):
+                with ThreadPoolExecutor(max_workers=4) as sub_ex:
+                    f_m1 = sub_ex.submit(fetch_real_forex_candles, sym_code, "1m", "7d")
+                    f_m5 = sub_ex.submit(fetch_real_forex_candles, sym_code, "5m", "60d")
+                    f_m15 = sub_ex.submit(fetch_real_forex_candles, sym_code, "15m", "60d")
+                    f_h1 = sub_ex.submit(fetch_real_forex_candles, sym_code, "1h", "2y")
+                    m1 = f_m1.result()
+                    m5 = f_m5.result()
+                    m15 = f_m15.result()
+                    h1 = f_h1.result()
+                return sym_code, m1, m5, m15, h1
 
-    return cache
+            with ThreadPoolExecutor(max_workers=min(4, len(yahoo_missing))) as ex:
+                for s_code, m1, m5, m15, h1 in ex.map(_fetch_sym_pack, yahoo_missing):
+                    if m15 is not None and h1 is not None:
+                        eff_m5 = m5 if (m5 is not None and len(m5) >= 220) else m15
+                        eff_m1 = m1 if (m1 is not None and len(m1) >= 220) else eff_m5
+                        cache[s_code] = {"m1": eff_m1, "m5": eff_m5, "m15": m15, "h1": h1}
+                        updated = True
+
+        if updated:
+            _PREPARED_MEM_CACHE.clear()
+            _SETUPS_MEM_CACHE.clear()
+            cache["_meta"] = {
+                "source": active_source,
+                "updated_at": datetime.datetime.now().strftime("%H:%M:%S %d/%m/%Y"),
+            }
+            tmp_file = CACHE_FILE + ".tmp"
+            try:
+                with open(tmp_file, "wb") as f:
+                    pickle.dump(cache, f)
+                os.replace(tmp_file, CACHE_FILE)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_file):
+                        os.remove(tmp_file)
+                except OSError:
+                    pass
+
+        return cache
 
 
-def resolve_effective_tf_mode(days: int, requested_tf: str = "AUTO", strategy_method: str = "HYBRID_AI_ENSEMBLE") -> str:
+def resolve_effective_tf_mode(days: int, requested_tf: str = "AUTO", strategy_method: str = "AI_SUPER_SYNTHESIS") -> str:
     """
     Tự động chọn khung nến tối ưu nhất cho Tài Khoản Thật (Acc Real):
     - Mặc định ưu tiên M15 (đến 2 Năm) và H1 (3 -> 10 Năm) để chống nhiễu Spread sàn Real.
@@ -228,12 +293,31 @@ def resolve_effective_tf_mode(days: int, requested_tf: str = "AUTO", strategy_me
     return "H1"
 
 
+def get_candidate_timeframes_for_horizon(days: int) -> List[str]:
+    """
+    Danh sách các Khung Nến chuẩn Tài Khoản Thật (Acc Real) có đủ dữ liệu lịch sử cho mốc `days`
+    và chống nhiễu Spread M1 để AI tự động dò chéo & xếp hạng:
+    - <= 14 ngày: M5, M15 (H1 quá ít nến trong 1–2 tuần)
+    - 15 .. 270 ngày (~9 tháng): M5, M15, H1 (đủ dữ liệu thực chiến cho cả 3 khung)
+    - 271 .. 730 ngày (~2 năm): M15, H1 (M5 giới hạn ~10 tháng trên MT5)
+    - > 730 ngày (3 ➔ 10 năm): H1 (Swing vĩ mô dài hạn)
+    """
+    d = max(1, int(days))
+    if d <= 14:
+        return ["M5", "M15"]
+    if d <= 270:
+        return ["M5", "M15", "H1"]
+    if d <= 730:
+        return ["M15", "H1"]
+    return ["H1"]
+
+
 def _get_prepared_market_data(
     symbols: List[str],
     days: int = 30,
     force_refresh: bool = False,
     tf_mode: str = "AUTO",
-    strategy_method: str = "HYBRID_AI_ENSEMBLE",
+    strategy_method: str = "AI_SUPER_SYNTHESIS",
 ) -> Tuple[Dict[str, Dict], Dict, str]:
     """
     Chuẩn bị và lưu đệm (RAM Cache) dữ liệu chỉ báo kỹ thuật cho cả 4 chế độ khung nến:
@@ -335,7 +419,7 @@ def _extract_all_historical_setups(
     breakeven_trigger_r: float = 1.2,
     use_trailing_stop: bool = True,
     trailing_trigger_r: float = 1.5,
-    strategy_method: str = "HYBRID_AI_ENSEMBLE",
+    strategy_method: str = "AI_SUPER_SYNTHESIS",
     progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> List[Dict]:
     """
@@ -358,7 +442,7 @@ def _extract_all_historical_setups(
         bool(use_trailing_stop),
         round(trailing_trigger_r, 2),
     )
-    full_cache_key = ("v18d_ictb2_full", tuple(sorted(prepared.keys()))) + param_sig
+    full_cache_key = ("v18d_proptp_full", tuple(sorted(prepared.keys()))) + param_sig
     if full_cache_key in _SETUPS_MEM_CACHE:
         if progress_cb:
             progress_cb(42, f"⚡ Tái sử dụng Cache chỉ số tức thì ({len(_SETUPS_MEM_CACHE[full_cache_key]):,} tín hiệu — 0s chờ)...")
@@ -370,7 +454,7 @@ def _extract_all_historical_setups(
     n_syms = max(1, len(sym_items))
 
     for sym_idx, (s, item) in enumerate(sym_items):
-        sym_cache_key = ("v18d_ictb2_sym", s) + param_sig
+        sym_cache_key = ("v18d_proptp_sym", s) + param_sig
         if sym_cache_key in _SETUPS_MEM_CACHE:
             cached_sym_setups = _SETUPS_MEM_CACHE[sym_cache_key]
             all_setups.extend(cached_sym_setups)
@@ -488,7 +572,7 @@ def _extract_all_historical_setups(
             bull_regime = (h1_c[i] >= h1_50[i]) and (ema21[i] >= ema50[i])
             bear_regime = (h1_c[i] <= h1_50[i]) and (ema21[i] <= ema50[i])
 
-            if strategy_method == "AI_SUPER_SYNTHESIS":
+            if strategy_method == "AI_SUPER_SYNTHESIS" or strategy_method not in STRATEGY_METHODS:
                 # 👑 Phương Pháp 0 (SIÊU PHƯƠNG PHÁP TỔNG HỢP AI — Đồng bộ Xu Hướng Động Chống Ngược Sóng Trong Ngày):
                 buy_subs = []
                 sell_subs = []
@@ -503,9 +587,10 @@ def _extract_all_historical_setups(
                         and 40.0 <= rsi[i] <= 66.0
                     ):
                         buy_subs.append(("SCALP_EMA_RIBBON_M5", "EMA Ribbon 9/21"))
-                    if c_arr[i] > hi8 and c_arr[i - 1] <= hi8 and plus_di[i] > minus_di[i] and macd_h[i] > macd_h[i - 1] and adx[i] >= 18.0:
+                    bo_ok_buy = (abs(c_arr[i] - ema21[i]) <= max(1e-8, atr[i]) * 1.58) and (rsi[i] <= 69.0)
+                    if bo_ok_buy and c_arr[i] > hi8 and c_arr[i - 1] <= hi8 and plus_di[i] > minus_di[i] and macd_h[i] > macd_h[i - 1] and adx[i] >= 18.0:
                         buy_subs.append(("MICRO_BREAKOUT_M1_M5", "Breakout 8 Nến"))
-                    if c_arr[i] > hi16 and c_arr[i - 1] <= hi16 and adx[i] >= 21.0 and plus_di[i] > minus_di[i] and macd_h[i] >= macd_h[i - 1]:
+                    if bo_ok_buy and c_arr[i] > hi16 and c_arr[i - 1] <= hi16 and adx[i] >= 21.0 and plus_di[i] > minus_di[i] and macd_h[i] >= macd_h[i - 1]:
                         buy_subs.append(("VOLATILITY_BREAKOUT", "Donchian 16"))
                     if (
                         ema50[i] >= ema200[i]
@@ -529,9 +614,10 @@ def _extract_all_historical_setups(
                         and 34.0 <= rsi[i] <= 60.0
                     ):
                         sell_subs.append(("SCALP_EMA_RIBBON_M5", "EMA Ribbon 9/21"))
-                    if c_arr[i] < lo8 and c_arr[i - 1] >= lo8 and minus_di[i] > plus_di[i] and macd_h[i] < macd_h[i - 1] and adx[i] >= 18.0:
+                    bo_ok_sell = (abs(c_arr[i] - ema21[i]) <= max(1e-8, atr[i]) * 1.58) and (rsi[i] >= 31.0)
+                    if bo_ok_sell and c_arr[i] < lo8 and c_arr[i - 1] >= lo8 and minus_di[i] > plus_di[i] and macd_h[i] < macd_h[i - 1] and adx[i] >= 18.0:
                         sell_subs.append(("MICRO_BREAKOUT_M1_M5", "Breakdown 8 Nến"))
-                    if c_arr[i] < lo16 and c_arr[i - 1] >= lo16 and adx[i] >= 21.0 and minus_di[i] > plus_di[i] and macd_h[i] <= macd_h[i - 1]:
+                    if bo_ok_sell and c_arr[i] < lo16 and c_arr[i - 1] >= lo16 and adx[i] >= 21.0 and minus_di[i] > plus_di[i] and macd_h[i] <= macd_h[i - 1]:
                         sell_subs.append(("VOLATILITY_BREAKOUT", "Donchian 16"))
                     if (
                         ema50[i] <= ema200[i]
@@ -617,9 +703,12 @@ def _extract_all_historical_setups(
                     reason = f"[EMA Ribbon #{tf_mode}] Hồi chạm dải EMA 9/21 bật giảm (RSI={rsi[i]:.0f})"
 
             elif strategy_method == "MICRO_BREAKOUT_M1_M5":
-                # Phương Pháp 4 (Cao Tần): Đột Phá Vi Mô Kênh 8 Nến Tốc Độ Cao
+                # Phương Pháp 4 (Cao Tần): Đột Phá Vi Mô Kênh 8 Nến Tốc Độ Cao (Chống mua đuổi khi nến đã giãn > 1.58x ATR khỏi EMA21)
+                bo_b = (abs(c_arr[i] - ema21[i]) <= max(1e-8, atr[i]) * 1.58) and (rsi[i] <= 69.0)
+                bo_s = (abs(c_arr[i] - ema21[i]) <= max(1e-8, atr[i]) * 1.58) and (rsi[i] >= 31.0)
                 if (
-                    c_arr[i] > hi8
+                    bo_b
+                    and c_arr[i] > hi8
                     and c_arr[i - 1] <= hi8
                     and bull_regime
                     and plus_di[i] > minus_di[i]
@@ -630,7 +719,8 @@ def _extract_all_historical_setups(
                     score = 79 + (adx_bonus // 2) + (2 if h1_50[i] > h1_200[i] else 0)
                     reason = f"[Micro Breakout #{tf_mode}] Phá đỉnh vi mô 8 nến (ADX={adx[i]:.0f})"
                 elif (
-                    c_arr[i] < lo8
+                    bo_s
+                    and c_arr[i] < lo8
                     and c_arr[i - 1] >= lo8
                     and bear_regime
                     and minus_di[i] > plus_di[i]
@@ -657,33 +747,6 @@ def _extract_all_historical_setups(
                     sig = -1
                     score = 79 + (adx_bonus // 2)
                     reason = f"[BB Sniper #{tf_mode}] Bắn tỉa Bollinger SELL thuận cấu trúc (RSI={rsi[i]:.0f})"
-
-            elif strategy_method == "SMC_ICT_LIQUIDITY":
-                # Phương Pháp 6: SMC / ICT Liquidity Sweep & Order Block Displacement (Thuận cấu trúc H1/H4)
-                liq_lo10 = lo10_prev_arr[i]
-                liq_hi10 = hi10_prev_arr[i]
-                if (
-                    bull_regime
-                    and (l_arr[i - 1] <= liq_lo10 or l_arr[i - 1] < bb_l[i - 1])
-                    and c_arr[i] > o_arr[i]
-                    and c_arr[i] > h_arr[i - 1]
-                    and macd_h[i] > macd_h[i - 1]
-                    and 36.0 <= rsi[i] <= 58.0
-                ):
-                    sig = 1
-                    score = 79 + int(max(0.0, 52.0 - rsi[i]) * 0.5) + (adx_bonus // 2)
-                    reason = f"[SMC Sweep #{tf_mode}] Quét thanh khoản đáy 10 nến + Nến Reclaim tăng (RSI={rsi[i]:.0f})"
-                elif (
-                    bear_regime
-                    and (h_arr[i - 1] >= liq_hi10 or h_arr[i - 1] > bb_u[i - 1])
-                    and c_arr[i] < o_arr[i]
-                    and c_arr[i] < l_arr[i - 1]
-                    and macd_h[i] < macd_h[i - 1]
-                    and 42.0 <= rsi[i] <= 64.0
-                ):
-                    sig = -1
-                    score = 79 + int(max(0.0, rsi[i] - 48.0) * 0.5) + (adx_bonus // 2)
-                    reason = f"[SMC Sweep #{tf_mode}] Quét thanh khoản đỉnh 10 nến + Nến Reclaim giảm (RSI={rsi[i]:.0f})"
 
             elif strategy_method == "TREND_PULLBACK_EMA":
                 # Phương Pháp 7: Thuận Xu Hướng Đợi Sóng Hồi EMA 21/50
@@ -732,145 +795,6 @@ def _extract_all_historical_setups(
                     sig = -1
                     score = 78 + adx_bonus + (2 if h1_50[i] < h1_200[i] else 0)
                     reason = f"[Volatility Breakdown #{tf_mode}] Phá đáy kênh 16 nến / BB Lower (ADX={adx[i]:.0f})"
-
-            elif strategy_method == "MACD_RSI_MOMENTUM":
-                # Phương Pháp 9: Xung Lực Đa Tầng MACD + RSI + ADX + Phá Đỉnh 8 Nến
-                if (
-                    bull_regime
-                    and ema21[i] >= ema50[i]
-                    and c_arr[i] > hi8
-                    and c_arr[i - 1] <= hi8
-                    and macd_h[i] > macd_h[i - 1]
-                    and 52.0 <= rsi[i] <= 70.0
-                    and adx[i] >= 20.0
-                    and plus_di[i] > minus_di[i]
-                ):
-                    sig = 1
-                    score = 78 + adx_bonus + (3 if macd_h[i] > 0 else 0)
-                    reason = f"[Momentum Matrix #{tf_mode}] Phá đỉnh 8 nến + MACD tăng + RSI={rsi[i]:.0f}"
-                elif (
-                    bear_regime
-                    and ema21[i] <= ema50[i]
-                    and c_arr[i] < lo8
-                    and c_arr[i - 1] >= lo8
-                    and macd_h[i] < macd_h[i - 1]
-                    and 30.0 <= rsi[i] <= 48.0
-                    and adx[i] >= 20.0
-                    and minus_di[i] > plus_di[i]
-                ):
-                    sig = -1
-                    score = 78 + adx_bonus + (3 if macd_h[i] < 0 else 0)
-                    reason = f"[Momentum Matrix #{tf_mode}] Phá đáy 8 nến + MACD giảm + RSI={rsi[i]:.0f}"
-
-            elif strategy_method == "MEAN_REVERSION_BB":
-                # Phương Pháp 10: Đảo Chiều Quá Mua / Quá Bán Cực Đại (Mean Reversion BB + RSI Thuận Vĩ Mô)
-                if (
-                    (l_arr[i - 1] < bb_l[i - 1] or l_arr[i] < bb_l[i])
-                    and c_arr[i] > bb_l[i]
-                    and c_arr[i] > o_arr[i]
-                    and c_arr[i] > h_arr[i - 1]
-                    and macd_h[i] >= macd_h[i - 1]
-                    and rsi[i] < 44.0
-                    and (bull_regime or rsi[i] < 30.0)
-                ):
-                    sig = 1
-                    score = 78 + int(max(0.0, 45.0 - rsi[i]) * 0.7)
-                    reason = f"[Mean Reversion #{tf_mode}] Rút chân tái nhập BB Lower (RSI={rsi[i]:.0f})"
-                elif (
-                    (h_arr[i - 1] > bb_u[i - 1] or h_arr[i] > bb_u[i])
-                    and c_arr[i] < bb_u[i]
-                    and c_arr[i] < o_arr[i]
-                    and c_arr[i] < l_arr[i - 1]
-                    and macd_h[i] <= macd_h[i - 1]
-                    and rsi[i] > 56.0
-                    and (bear_regime or rsi[i] > 70.0)
-                ):
-                    sig = -1
-                    score = 78 + int(max(0.0, rsi[i] - 55.0) * 0.7)
-                    reason = f"[Mean Reversion #{tf_mode}] Rút râu tái nhập BB Upper (RSI={rsi[i]:.0f})"
-
-            else:
-                # Phương Pháp 1 (Mặc định): HYBRID_AI_ENSEMBLE (Tối ưu chuyên biệt từng cặp tiền)
-                if s == "EURUSD":
-                    if bull_regime and plus_di[i] >= minus_di[i]:
-                        if c_arr[i] > hi16 and c_arr[i - 1] <= hi16 and adx[i] > 21:
-                            sig = 1
-                            score = 78 + adx_bonus
-                            reason = f"[Hybrid #{tf_mode}] EURUSD Uptrend + Phá vỡ đỉnh 16 nến (ADX={adx[i]:.0f})"
-                        elif ema21[i] > ema50[i] and l_arr[i] <= ema21[i] and c_arr[i] > ema21[i] and c_arr[i] > o_arr[i]:
-                            sig = 1
-                            score = 76 + adx_bonus
-                            reason = f"[Hybrid #{tf_mode}] EURUSD Uptrend + Pullback EMA21 rút chân (ADX={adx[i]:.0f})"
-                    elif bear_regime and minus_di[i] >= plus_di[i]:
-                        if c_arr[i] < lo16 and c_arr[i - 1] >= lo16 and adx[i] > 21:
-                            sig = -1
-                            score = 78 + adx_bonus
-                            reason = f"[Hybrid #{tf_mode}] EURUSD Downtrend + Phá vỡ đáy 16 nến (ADX={adx[i]:.0f})"
-                        elif ema21[i] < ema50[i] and h_arr[i] >= ema21[i] and c_arr[i] < ema21[i] and c_arr[i] < o_arr[i]:
-                            sig = -1
-                            score = 76 + adx_bonus
-                            reason = f"[Hybrid #{tf_mode}] EURUSD Downtrend + Pullback EMA21 rút râu (ADX={adx[i]:.0f})"
-
-                elif s in ("GBPUSD", "GBPJPY", "EURJPY"):
-                    if (
-                        c_arr[i] > bb_u[i]
-                        and c_arr[i - 1] <= bb_u[i - 1]
-                        and bull_regime
-                        and plus_di[i] > minus_di[i]
-                        and macd_h[i] > macd_h[i - 1]
-                    ):
-                        sig = 1
-                        score = 78 + (adx_bonus // 2) + (3 if h1_50[i] > h1_200[i] else 0)
-                        reason = f"[Hybrid #{tf_mode}] {s} Volatility Expansion vượt BB Upper"
-                    elif (
-                        c_arr[i] < bb_l[i]
-                        and c_arr[i - 1] >= bb_l[i - 1]
-                        and bear_regime
-                        and minus_di[i] > plus_di[i]
-                        and macd_h[i] < macd_h[i - 1]
-                    ):
-                        sig = -1
-                        score = 78 + (adx_bonus // 2) + (3 if h1_50[i] < h1_200[i] else 0)
-                        reason = f"[Hybrid #{tf_mode}] {s} Volatility Expansion thủng BB Lower"
-
-                elif s == "USDJPY":
-                    if hrs[i] in (6, 7, 8, 9, 12, 13, 14, 15, 16):
-                        if (
-                            c_arr[i] > bb_u[i]
-                            and c_arr[i - 1] <= bb_u[i - 1]
-                            and bull_regime
-                            and ema50[i] > ema200[i]
-                            and plus_di[i] > minus_di[i]
-                        ):
-                            sig = 1
-                            score = 79 + (adx_bonus // 2) + (3 if h1_50[i] > h1_200[i] else 0)
-                            reason = f"[Hybrid #{tf_mode}] USDJPY Killzone Volatility Breakout"
-                        elif (
-                            c_arr[i] < bb_l[i]
-                            and c_arr[i - 1] >= bb_l[i - 1]
-                            and bear_regime
-                            and ema50[i] < ema200[i]
-                            and minus_di[i] > plus_di[i]
-                        ):
-                            sig = -1
-                            score = 79 + (adx_bonus // 2) + (3 if h1_50[i] < h1_200[i] else 0)
-                            reason = f"[Hybrid #{tf_mode}] USDJPY Killzone Volatility Breakdown"
-
-                else:
-                    if bull_regime and (
-                        (l_arr[i - 1] < bb_l[i - 1] and c_arr[i] > bb_l[i] and c_arr[i] > h_arr[i - 1] and rsi[i] < 46)
-                        or (c_arr[i] > hi16 and c_arr[i - 1] <= hi16 and plus_di[i] > minus_di[i] and adx[i] > 22)
-                    ):
-                        sig = 1
-                        score = 79 + int(max(0.0, 48.0 - rsi[i]) * 0.5) + (adx_bonus // 2)
-                        reason = f"[Hybrid #{tf_mode}] {s} SMC Sweep / Breakout Thuận Xu Hướng Tăng"
-                    elif bear_regime and (
-                        (h_arr[i - 1] > bb_u[i - 1] and c_arr[i] < bb_u[i] and c_arr[i] < l_arr[i - 1] and rsi[i] > 54)
-                        or (c_arr[i] < lo16 and c_arr[i - 1] >= lo16 and minus_di[i] > plus_di[i] and adx[i] > 22)
-                    ):
-                        sig = -1
-                        score = 79 + int(max(0.0, rsi[i] - 52.0) * 0.5) + (adx_bonus // 2)
-                        reason = f"[Hybrid #{tf_mode}] {s} SMC Sweep / Breakdown Thuận Xu Hướng Giảm"
 
             score = min(96, score)
             if sig == 0 or score < min_confluence_score:
@@ -925,7 +849,8 @@ def _extract_all_historical_setups(
                         be_locked = True
                         sl = ent + 0.22 * sl_dist
                     if use_trailing_stop and max_favorable_r >= trailing_trigger_r:
-                        new_sl = ent + (max_favorable_r - 0.65) * sl_dist
+                        trail_gap_r = 0.52 if max_favorable_r >= (rr_ratio * 0.88) else 0.72
+                        new_sl = ent + (max_favorable_r - trail_gap_r) * sl_dist
                         if new_sl > sl:
                             sl = new_sl
                 else:
@@ -955,7 +880,8 @@ def _extract_all_historical_setups(
                         be_locked = True
                         sl = ent - 0.22 * sl_dist
                     if use_trailing_stop and max_favorable_r >= trailing_trigger_r:
-                        new_sl = ent - (max_favorable_r - 0.65) * sl_dist
+                        trail_gap_r = 0.52 if max_favorable_r >= (rr_ratio * 0.88) else 0.72
+                        new_sl = ent - (max_favorable_r - trail_gap_r) * sl_dist
                         if new_sl < sl:
                             sl = new_sl
             else:
@@ -1147,16 +1073,33 @@ def run_real_market_backtest(
     if progress_cb:
         progress_cb(52, f"🧠 Đang mô phỏng Lãi Kép & Chấm điểm AI 18 Chiều ({actual_days} ngày • {eff_tf})...")
 
-    ai_engine = AISelfLearningEngine()
+    ai_engine = AISelfLearningEngine() if save_ai_state else _get_readonly_ai_engine()
     has_prior_gen = int(ai_engine.state.get("generation", 0)) >= 1
+    if not has_prior_gen and not save_ai_state:
+        ai_engine = AISelfLearningEngine()
+    # Luôn làm sạch bộ đếm chuỗi thắng/thua trong ngày (recent_regime_memory) khi bắt đầu cửa sổ Backtest lịch sử
+    # để timestamp của hiện tại không làm sai lệch mốc quá khứ và đảm bảo tính nhất quán giữa các mốc 1T / 2T / 3T / 1N.
+    ai_engine.state["recent_regime_memory"] = {}
     if save_ai_state:
         ai_engine.prepare_continual_epoch(decay_factor=0.85)
 
     balance = float(initial_capital)
     peak_balance = balance
     max_dd_pct = 0.0
+    max_daily_dd_pct = 0.0
+    day_anchor_map: Dict[datetime.date, float] = {}
     wins = 0
     losses = 0
+    tp_count = 0
+    trail_count = 0
+    be_count = 0
+    sl_count = 0
+    time_close_count = 0
+    tp_pnl = 0.0
+    trail_pnl = 0.0
+    be_pnl = 0.0
+    sl_pnl = 0.0
+    time_close_pnl = 0.0
     raw_wins = 0
     raw_losses = 0
     raw_gross_r_win = 0.0
@@ -1339,33 +1282,6 @@ def run_real_market_backtest(
 
         is_vetoed = is_ai_trap_veto or is_capital_skip
 
-        # AI học từ kết quả của mô hình & bộ chỉ số này SAU khi đã đưa ra quyết định
-        # (Lệnh bị Veto học phản thực tế ở weight=0.55; Lệnh thực thi học full weight >= 1.05 kèm cập nhật chuỗi Thắng/Thua trong ngày)
-        learn_weight = 0.55 if is_vetoed else (1.18 if t["r_mult"] < 0 else 1.05)
-        ai_engine.record_trade_experience(
-            symbol=t["symbol"],
-            direction=t["type"],
-            hour_utc=t["hour_utc"],
-            adx_val=t["adx"],
-            rsi_val=t["rsi"],
-            r_mult=t["r_mult"],
-            strategy_method=strategy_method,
-            weight=learn_weight,
-            sub_method=sub_m,
-            ema_stretch_atr=ema_st,
-            macd_accel=macd_ac,
-            di_spread=di_sp,
-            body_ratio=body_r,
-            consensus_count=consensus_n,
-            trade_ts=float(t["close_dt"].timestamp()),
-            vol_ratio=vol_r,
-            bar_money_flow=bar_mf,
-            money_flow_8=mf8,
-            opp_wick_ratio=opp_wk,
-            pa_pattern=pa_pat,
-            swing_structure=sw_st,
-        )
-
         if is_capital_skip and not is_ai_trap_veto:
             capital_skip_count += 1
             continue
@@ -1383,6 +1299,41 @@ def run_real_market_backtest(
                 ai_veto_losses += 1
             continue
 
+        # Đồng bộ 100% với Live MT5: Chỉ cập nhật kinh nghiệm từ các lệnh THỰC SỰ ĐƯỢC VÀO (không nạp hàng nghìn lệnh nhiễu bị Veto làm loãng bộ nhớ AI).
+        # Khi chỉ chạy kiểm thử Backtest (save_ai_state=False) trên bộ não đã huấn luyện (has_prior_gen=True),
+        # chỉ cập nhật phản xạ chuỗi thắng/thua trong ngày (_update_recent_regime) để giữ kết quả nhất quán tuyệt đối giữa 1T / 2T / 3T / 1N.
+        close_ts_bt = float(t["close_dt"].timestamp())
+        if save_ai_state or not has_prior_gen:
+            learn_weight = 1.18 if t["r_mult"] < 0 else 1.05
+            ai_engine.record_trade_experience(
+                symbol=t["symbol"],
+                direction=t["type"],
+                hour_utc=t["hour_utc"],
+                adx_val=t["adx"],
+                rsi_val=t["rsi"],
+                r_mult=t["r_mult"],
+                strategy_method=strategy_method,
+                weight=learn_weight,
+                sub_method=sub_m,
+                ema_stretch_atr=ema_st,
+                macd_accel=macd_ac,
+                di_spread=di_sp,
+                body_ratio=body_r,
+                consensus_count=consensus_n,
+                trade_ts=close_ts_bt,
+                vol_ratio=vol_r,
+                bar_money_flow=bar_mf,
+                money_flow_8=mf8,
+                opp_wick_ratio=opp_wk,
+                pa_pattern=pa_pat,
+                swing_structure=sw_st,
+            )
+        else:
+            from ai_learner import normalize_pattern_family
+            pat_fam_bt = normalize_pattern_family(sub_m if sub_m else strategy_method)
+            ai_engine._update_recent_regime(f"{t['symbol'].upper()}_{t['type']}", t["r_mult"], close_ts_bt)
+            ai_engine._update_recent_regime(f"{t['symbol'].upper()}|{pat_fam_bt}|{t['type']}", t["r_mult"], close_ts_bt)
+
         active_close_times.append(t["close_dt"])
 
         # ==================== QUẢN TRỊ VỐN & LÃI KÉP THỰC CHIẾN ACC REAL (KHÔNG LỢI NHUẬN ẢO) ====================
@@ -1397,15 +1348,15 @@ def run_real_market_backtest(
         elif cur_dd > 5.5:
             risk_mult = round(risk_mult * 0.72, 2)
 
-        # Cơ chế Lãi Kép Bậc Thang Thực Tế (Reserve-Protected Real Compounding):
-        # Chỉ tái đầu tư một phần lợi nhuận ròng vào việc tăng Lot, giữ lại quỹ dự phòng để không bao giờ phình số liệu ảo!
+        # Cơ chế Lãi Kép Bậc Thang Thực Tế (Reserve-Protected Real Compounding — Nhất quán theo Số Dư, KHÔNG nhảy bậc cứng theo số ngày chọn):
+        # Tái đầu tư ổn định 38% lợi nhuận ròng kết hợp trần logarit để vừa giữ nguyên tốc độ tăng trưởng ở cùng 1 mức vốn, vừa chống phình Lot ảo nhiều năm!
         profit_accum = max(0.0, balance - initial_capital)
         if balance <= initial_capital:
             compounding_base = balance
         else:
-            reinvest_rate = 0.42 if days <= 60 else (0.28 if days <= 365 else 0.16)
+            reinvest_rate = 0.38
             linear_comp = initial_capital + profit_accum * reinvest_rate
-            log_cap = initial_capital * (1.0 + math.log1p(profit_accum / max(10.0, initial_capital)) * 2.0)
+            log_cap = initial_capital * (1.0 + math.log1p(profit_accum / max(10.0, initial_capital)) * 2.2)
             compounding_base = min(linear_comp, log_cap)
 
         base_risk_cap = min(risk_pct, 1.8 if initial_capital < 500.0 else (1.3 if initial_capital < 2000.0 else 0.85))
@@ -1446,6 +1397,33 @@ def run_real_market_backtest(
             losses += 1
             gross_loss += abs(pnl_usd)
             ps["l"] += 1
+
+        oc_str = str(t.get("outcome", "")).upper()
+        if oc_str.startswith("WIN"):
+            tp_count += 1
+            tp_pnl += pnl_usd
+        elif oc_str.startswith("TRAIL"):
+            trail_count += 1
+            trail_pnl += pnl_usd
+        elif oc_str.startswith("BE"):
+            be_count += 1
+            be_pnl += pnl_usd
+        elif oc_str.startswith("LOSS"):
+            sl_count += 1
+            sl_pnl += pnl_usd
+        else:
+            time_close_count += 1
+            time_close_pnl += pnl_usd
+
+        tr_day = t["close_dt"].date()
+        prev_balance = round(balance - pnl_usd, 2)
+        if tr_day not in day_anchor_map:
+            day_anchor_map[tr_day] = max(float(initial_capital), prev_balance)
+        day_anchor = day_anchor_map[tr_day]
+        if day_anchor > 0 and balance < day_anchor:
+            d_dd = (day_anchor - balance) / day_anchor * 100.0
+            if d_dd > max_daily_dd_pct:
+                max_daily_dd_pct = d_dd
 
         if balance > peak_balance:
             peak_balance = balance
@@ -1502,6 +1480,7 @@ def run_real_market_backtest(
             vetoed=ai_veto_count,
         )
         learned_rules = ai_engine.synthesize_learned_rules()
+        _invalidate_readonly_ai_cache()
     else:
         learned_rules = ai_engine.state.get("learned_rules", [])
 
@@ -1538,6 +1517,21 @@ def run_real_market_backtest(
         "profit_factor": profit_factor,
         "raw_profit_factor": raw_pf,
         "max_dd_pct": round(max_dd_pct, 2),
+        "max_daily_dd_pct": round(max_daily_dd_pct, 2),
+        "tp_count": tp_count,
+        "tp_pct": round(tp_count / max(1, total_trades) * 100.0, 1) if total_trades > 0 else 0.0,
+        "tp_pnl": round(tp_pnl, 2),
+        "trail_count": trail_count,
+        "trail_pct": round(trail_count / max(1, total_trades) * 100.0, 1) if total_trades > 0 else 0.0,
+        "trail_pnl": round(trail_pnl, 2),
+        "be_count": be_count,
+        "be_pct": round(be_count / max(1, total_trades) * 100.0, 1) if total_trades > 0 else 0.0,
+        "be_pnl": round(be_pnl, 2),
+        "sl_count": sl_count,
+        "sl_pct": round(sl_count / max(1, total_trades) * 100.0, 1) if total_trades > 0 else 0.0,
+        "sl_pnl": round(sl_pnl, 2),
+        "time_close_count": time_close_count,
+        "time_close_pnl": round(time_close_pnl, 2),
         "ai_veto_count": ai_veto_count,
         "ai_veto_losses": ai_veto_losses,
         "ai_veto_hard_losses": ai_veto_hard_losses,
@@ -1580,16 +1574,49 @@ def run_real_market_backtest(
     return result_dict
 
 
-def _score_backtest_quality(r: Dict) -> float:
+def _score_backtest_quality(r: Dict, days: int = 0) -> float:
+    """
+    Chấm điểm Chất Lượng Thực Chiến Tài Khoản Thật (Quant Risk-Adjusted Score):
+    - Cân bằng đồng thời: Lợi nhuận ròng (ROI), Profit Factor, Winrate và mức Sụt giảm vốn (MaxDD).
+    - Tích hợp hệ số tin cậy mẫu thống kê theo số ngày (stat_conf) để loại bỏ hiện tượng 3–6 lệnh ăn may đứng Top 1.
+    - Trừ điểm rủi ro nhiễu Spread/trượt giá trên khung M1 đối với Tài Khoản Thật.
+    """
     n = int(r.get("total_trades", 0))
     if n <= 0:
         return -999.0
-    pf = min(6.0, float(r.get("profit_factor", 0.0)))
-    wr = float(r.get("win_rate", 0.0))
+    eff_days = max(1, int(days or r.get("actual_days") or r.get("days") or 30))
+    net = float(r.get("net_profit", 0.0))
     roi = float(r.get("roi_pct", 0.0))
+    pf = float(r.get("profit_factor", 0.0))
+    wr = float(r.get("win_rate", 0.0))
     dd = float(r.get("max_dd_pct", 0.0))
-    sample_factor = min(1.0, n / 6.0)
-    return sample_factor * ((pf * 24.0) + (wr * 0.45) + min(75.0, roi * 0.35)) - max(0.0, dd - 9.5) * 2.4
+    tf_u = str(r.get("tf_mode", "")).upper()
+
+    if net <= 0.0 or pf < 1.02:
+        return round(-200.0 + roi - dd * 2.0, 3)
+
+    target_trades = max(6.0, min(65.0, eff_days * 0.45))
+    stat_conf = min(1.0, (n / target_trades) ** 0.65)
+
+    pf_capped = min(2.40, pf)
+    pf_score = max(0.0, (pf_capped - 1.0) * 28.0)
+    roi_score = min(105.0, (max(0.0, roi) ** 0.80) * 3.4)
+    wr_score = max(0.0, wr - 45.0) * 0.60
+    dd_penalty = dd * 1.35 + max(0.0, dd - 7.0) * 2.60
+    m1_spread_penalty = 9.5 if tf_u == "M1" else 0.0
+
+    raw_q = stat_conf * (pf_score + roi_score + wr_score) - dd_penalty - m1_spread_penalty
+    return round(raw_q, 3)
+
+
+def _min_trades_floor_for_tf(days: int, tf_code: str) -> int:
+    d = max(1, int(days))
+    tf_u = str(tf_code or "M15").upper()
+    if tf_u == "H1":
+        return max(3, min(18, int(d * 0.12)))
+    if tf_u == "M15":
+        return max(4, min(28, int(d * 0.22)))
+    return max(5, min(35, int(d * 0.35)))
 
 
 def generate_post_backtest_recommendation(
@@ -1612,8 +1639,9 @@ def generate_post_backtest_recommendation(
     tournament_rankings: Optional[List[Dict]] = None,
 ) -> Dict:
     """
-    Phân tích chuyên sâu kết quả sau Backtest & Dò tinh chỉnh quanh bộ chỉ số hiện tại (Micro-Calibration)
-    để đưa ra Phương Án Gợi Ý cụ thể kèm thông số chuẩn nhất có thể áp dụng 1 chạm sang Live.
+    Phân tích chuyên sâu kết quả sau Backtest & Tự động dò chéo Đa Khung Nến (M5 / M15 / H1) + Chiến Thuật Tinh Hoa
+    + Tinh chỉnh vi mô (Điểm hội tụ, R:R) để người dùng chưa biết chọn Khung Nến hay Phương Pháp nào
+    vẫn luôn nhận được cấu hình tối ưu 1 chạm sang Live.
     """
     cur_pf = float(base_res.get("profit_factor", 0.0))
     cur_wr = float(base_res.get("win_rate", 0.0))
@@ -1621,7 +1649,7 @@ def generate_post_backtest_recommendation(
     cur_net = float(base_res.get("net_profit", 0.0))
     cur_roi = float(base_res.get("roi_pct", 0.0))
     cur_n = int(base_res.get("total_trades", 0))
-    base_q = _score_backtest_quality(base_res)
+    base_q = _score_backtest_quality(base_res, days=days)
 
     best_cand = {
         "strategy_method": strategy_method,
@@ -1635,19 +1663,15 @@ def generate_post_backtest_recommendation(
         "change_notes": [],
     }
 
-    # 1. Dò tinh chỉnh nhanh bộ chỉ số chuẩn nhất (Điểm hội tụ, R:R, Phương pháp Tổng Hợp AI) trên RAM Cache
-    probes = [
-        (strategy_method, min(82, int(min_confluence_score) + 2), round(float(rr_ratio), 2), f"Nâng Điểm hội tụ {min_confluence_score}➔{min(82, int(min_confluence_score)+2)}"),
-        (strategy_method, max(70, int(min_confluence_score) - 2), round(float(rr_ratio), 2), f"Mở Điểm hội tụ {min_confluence_score}➔{max(70, int(min_confluence_score)-2)}"),
-        (strategy_method, int(min_confluence_score), 2.5 if abs(rr_ratio - 2.5) >= 0.25 else 2.0, f"Chuẩn hóa R:R 1:{2.5 if abs(rr_ratio - 2.5) >= 0.25 else 2.0}"),
-    ]
-    if strategy_method != "AI_SUPER_SYNTHESIS" and not tournament_rankings:
-        probes.append(("AI_SUPER_SYNTHESIS", int(min_confluence_score), round(float(rr_ratio), 2), "Chuyển sang Siêu Phương Pháp Tổng Hợp AI"))
+    cand_tfs = get_candidate_timeframes_for_horizon(days)
+    tested_keys = {(strategy_method, str(tf_mode).upper(), int(min_confluence_score), round(float(rr_ratio), 2))}
 
-    min_req_trades = max(3, int(cur_n * 0.35)) if cur_n >= 6 else 2
-    for p_method, p_score, p_rr, p_note in probes:
-        if p_method == strategy_method and p_score == int(min_confluence_score) and abs(p_rr - rr_ratio) < 0.05:
-            continue
+    def _probe_candidate(p_method: str, p_tf: str, p_score: int, p_rr: float):
+        nonlocal best_cand
+        k = (p_method, str(p_tf).upper(), int(p_score), round(float(p_rr), 2))
+        if k in tested_keys:
+            return
+        tested_keys.add(k)
         cand_r = run_real_market_backtest(
             symbols=symbols,
             days=days,
@@ -1666,32 +1690,93 @@ def generate_post_backtest_recommendation(
             random_window=False,
             strategy_method=p_method,
             save_ai_state=False,
-            tf_mode=tf_mode,
+            tf_mode=p_tf,
             progress_cb=None,
             compute_recommendation=False,
         )
-        if int(cand_r.get("total_trades", 0)) < min_req_trades:
-            continue
-        q = _score_backtest_quality(cand_r)
-        if q > best_cand["quality"] + 2.2 and float(cand_r.get("net_profit", 0.0)) > cur_net:
+        eff_cand_tf = str(cand_r.get("tf_mode", p_tf)).upper()
+        if int(cand_r.get("total_trades", 0)) < _min_trades_floor_for_tf(days, eff_cand_tf):
+            return
+        q = _score_backtest_quality(cand_r, days=days)
+        cand_net = float(cand_r.get("net_profit", 0.0))
+        cand_pf = float(cand_r.get("profit_factor", 0.0))
+        cand_dd = float(cand_r.get("max_dd_pct", 0.0))
+
+        is_better = False
+        if cur_net <= 0.0 and cand_net > cur_net and q > best_cand["quality"]:
+            is_better = True
+        elif str(tf_mode).upper() == "M1" and eff_cand_tf != "M1" and cand_net > 0 and cand_pf >= 1.25 and q > best_cand["quality"] + 1.8:
+            is_better = True
+        elif q > best_cand["quality"] + 2.2 and (
+            cand_net > float(best_cand["res"].get("net_profit", 0.0)) * 1.03
+            or (
+                cand_net >= cur_net * 0.90
+                and cand_pf >= cur_pf + 0.22
+                and cand_dd <= max(2.5, cur_dd * 0.80)
+            )
+        ):
+            is_better = True
+
+        if is_better:
             best_cand = {
                 "strategy_method": p_method,
-                "tf_mode": tf_mode,
-                "min_confluence_score": p_score,
-                "rr_ratio": p_rr,
+                "tf_mode": eff_cand_tf,
+                "min_confluence_score": int(p_score),
+                "rr_ratio": round(float(p_rr), 2),
                 "risk_pct": round(float(risk_pct), 2),
                 "symbols": list(symbols),
                 "res": cand_r,
                 "quality": q,
-                "change_notes": [p_note],
+                "change_notes": [],
             }
 
-    # Nếu vừa chạy bảng xếp hạng Đua Top 12 Chiến Thuật và có chiến thuật #1 vượt trội hơn hẳn
+    # Pha 1: Tự động dò chéo Đa Khung Nến (M5 / M15 / H1) × Phương Pháp Hiện Tại & Top Phương Pháp Chủ Lực
+    if not tournament_rankings:
+        base_rr = round(float(rr_ratio), 2)
+        base_sc = int(min_confluence_score)
+        stage1_pairs: List[Tuple[str, str]] = []
+        for c_tf in cand_tfs:
+            stage1_pairs.append((strategy_method, c_tf))
+        for core_m in ("AI_SUPER_SYNTHESIS", "TREND_PULLBACK_EMA", "SCALP_EMA_RIBBON_M5"):
+            if core_m in STRATEGY_METHODS:
+                for c_tf in cand_tfs:
+                    if core_m == "SCALP_EMA_RIBBON_M5" and c_tf == "H1":
+                        continue
+                    stage1_pairs.append((core_m, c_tf))
+        seen_s1 = set()
+        for s1_m, s1_tf in stage1_pairs:
+            if (s1_m, s1_tf) not in seen_s1:
+                seen_s1.add((s1_m, s1_tf))
+                _probe_candidate(s1_m, s1_tf, base_sc, base_rr)
+
+    # Nếu vừa chạy bảng xếp hạng Đua Top Đa Khung và có quán quân #1 vượt trội
     if tournament_rankings and len(tournament_rankings) > 0:
         top1 = tournament_rankings[0]
-        if top1["method_key"] != best_cand["strategy_method"] and float(top1.get("net_profit", 0.0)) > float(best_cand["res"].get("net_profit", 0.0)) * 1.08:
+        top1_q = float(top1.get("quality_score", _score_backtest_quality(top1, days=days)))
+        if (top1["method_key"] != best_cand["strategy_method"] or top1.get("tf_mode") != best_cand["tf_mode"]) and top1_q > best_cand["quality"] + 1.5:
             best_cand["strategy_method"] = top1["method_key"]
-            best_cand["change_notes"] = [f"Chọn Quán Quân #{top1['rank']} {top1['method_name'].split('(')[0].strip()}"]
+            best_cand["tf_mode"] = str(top1.get("tf_mode", best_cand["tf_mode"]))
+
+    # Pha 2: Tinh chỉnh vi mô Điểm hội tụ (±2đ) và R:R (1:2.0 / 1:2.5) ngay trên Khung Nến & Phương Pháp tốt nhất vừa tìm được
+    anchor_m = best_cand["strategy_method"]
+    anchor_tf = best_cand["tf_mode"]
+    alt_rr = 2.5 if abs(float(rr_ratio) - 2.5) >= 0.25 else 2.0
+    _probe_candidate(anchor_m, anchor_tf, min(82, int(min_confluence_score) + 2), round(float(rr_ratio), 2))
+    _probe_candidate(anchor_m, anchor_tf, max(70, int(min_confluence_score) - 2), round(float(rr_ratio), 2))
+    _probe_candidate(anchor_m, anchor_tf, int(min_confluence_score), alt_rr)
+
+    # Tổng hợp danh sách thay đổi rõ ràng so với cấu hình gốc người dùng đang chọn
+    auto_notes = []
+    if str(best_cand["tf_mode"]).upper() != str(tf_mode).upper():
+        auto_notes.append(f"Đổi Khung nến {tf_mode}➔{best_cand['tf_mode']}")
+    if best_cand["strategy_method"] != strategy_method:
+        m_lbl = STRATEGY_METHODS.get(best_cand["strategy_method"], best_cand["strategy_method"]).split("(")[0].strip()
+        auto_notes.append(f"Chuyển sang {m_lbl}")
+    if int(best_cand["min_confluence_score"]) != int(min_confluence_score):
+        auto_notes.append(f"Điểm lọc {min_confluence_score}➔{best_cand['min_confluence_score']}đ")
+    if abs(float(best_cand["rr_ratio"]) - float(rr_ratio)) >= 0.05:
+        auto_notes.append(f"Chuẩn hóa R:R 1:{best_cand['rr_ratio']}")
+    best_cand["change_notes"] = auto_notes
 
     # 2. Giải phẫu hiệu quả từng Mã / Chỉ Số trong danh mục (Portfolio Audit)
     p_stats = base_res.get("pair_stats", {}) or {}
@@ -1771,54 +1856,75 @@ def generate_post_backtest_recommendation(
     else:
         session_note = "Khung giờ thanh khoản khuyến nghị: 14:00 – 23:30 Giờ Việt Nam (Phiên Âu & Đầu Phiên Mỹ)."
 
-    # 5. Đánh giá tổng quát & Tạo thông điệp Phương Án Gợi Ý
+    # 5. Đánh giá tổng quát & Tạo thông điệp Phương Án Gợi Ý (Kèm hướng dẫn tự động chọn Khung Nến & Phương Pháp cho người mới)
     has_upgrade = len(best_cand["change_notes"]) > 0
     b_res = best_cand["res"]
     m_short = STRATEGY_METHODS.get(best_cand["strategy_method"], best_cand["strategy_method"]).split("(")[0].strip()
+    m1_warn_prefix = (
+        f"⚠️ Khung M1 chịu nhiễu Spread sàn Real — AI đã tự dò chéo Đa Khung ({'/'.join(cand_tfs)}) và tìm thấy cấu hình tối ưu hơn: "
+        if (str(tf_mode).upper() == "M1" and str(best_cand["tf_mode"]).upper() != "M1" and has_upgrade)
+        else ""
+    )
 
     if cur_n == 0:
         grade = "CAUTION"
         badge_vn = "🟡 CHƯA PHÁT SINH LỆNH Ở NGƯỠNG NÀY"
-        param_note = f"Bộ lọc hiện tại quá khắt khe trong {days} ngày ➔ Gợi ý hạ Điểm hội tụ xuống {max(70, min_confluence_score - 3)} hoặc tăng Chu kỳ học lên 30–90 ngày."
-        best_cand["min_confluence_score"] = max(70, min_confluence_score - 3)
-        has_upgrade = True
-    elif cur_pf >= 1.65 and cur_net > 0 and cur_dd <= 13.5:
+        if has_upgrade and b_res is not base_res and int(b_res.get("total_trades", 0)) > 0:
+            param_note = (
+                f"Khung hiện tại chưa có lệnh ➔ AI gợi ý {', '.join(best_cand['change_notes'])} "
+                f"đạt {b_res['total_trades']} lệnh | WR {b_res['win_rate']:.1f}% | PF {b_res['profit_factor']:.2f} | Lãi +${b_res['net_profit']:.2f}!"
+            )
+        else:
+            param_note = f"Bộ lọc hiện tại quá khắt khe trong {days} ngày ➔ Gợi ý hạ Điểm hội tụ xuống {max(70, min_confluence_score - 3)} hoặc bấm [🤖 AI Tự Chọn Phương Pháp & Khung Nến]."
+            best_cand["min_confluence_score"] = max(70, min_confluence_score - 3)
+            has_upgrade = True
+    elif cur_pf >= 1.65 and cur_net > 0 and cur_dd <= 13.5 and str(tf_mode).upper() != "M1":
         grade = "EXCELLENT"
         badge_vn = "🟢 ĐẠT CHUẨN THỰC CHIẾN CAO"
         if has_upgrade and b_res is not base_res:
             param_note = (
                 f"Cấu hình hiện tại đã tốt (PF {cur_pf:.2f}, WR {cur_wr:.1f}%), nhưng nếu {', '.join(best_cand['change_notes'])} "
-                f"sẽ nâng lên WR {b_res['win_rate']:.1f}% | PF {b_res['profit_factor']:.2f} | Lãi +${b_res['net_profit']:.2f} ({b_res['roi_pct']:+.1f}%)."
+                f"sẽ nâng lên WR {b_res['win_rate']:.1f}% | PF {b_res['profit_factor']:.2f} | MaxDD {b_res['max_dd_pct']:.1f}% | Lãi +${b_res['net_profit']:.2f} ({b_res['roi_pct']:+.1f}%)."
             )
         else:
-            param_note = f"Bộ chỉ số hiện tại ({m_short} • Khung {tf_mode} • Điểm >= {min_confluence_score} • R:R 1:{rr_ratio}) đang khớp rất chuẩn (PF {cur_pf:.2f}, WR {cur_wr:.1f}%) — Sẵn sàng chạy Live!"
+            param_note = (
+                f"Bộ chỉ số hiện tại ({m_short} • Khung {tf_mode} chuẩn Acc Real • Điểm >= {min_confluence_score} • R:R 1:{rr_ratio}) "
+                f"đã tối ưu trên cả {len(cand_tfs)} khung ({'/'.join(cand_tfs)}) với PF {cur_pf:.2f}, WR {cur_wr:.1f}%, MaxDD {cur_dd:.1f}% — Sẵn sàng chạy Live!"
+            )
     elif cur_net > 0:
         grade = "GOOD"
-        badge_vn = "🟡 CÓ LÃI — NÊN TINH CHỈNH THEO GỢI Ý"
+        badge_vn = (
+            "🟠 ĐANG DÙNG NẾN M1 NHIỄU SPREAD — AI KHUYẾN NGHỊ ĐỔI KHUNG NẾN"
+            if (str(tf_mode).upper() == "M1" and has_upgrade)
+            else "🟡 CÓ LÃI — AI ĐÃ TÌM THẤY KHUNG NẾN / THÔNG SỐ TỐI ƯU HƠN"
+            if has_upgrade
+            else "🟢 CẤU HÌNH ỔN ĐỊNH TRONG CHU KỲ NÀY"
+        )
         if has_upgrade and b_res is not base_res:
             param_note = (
-                f"Gợi ý tối ưu: {', '.join(best_cand['change_notes'])} ➔ Giúp nâng PF {cur_pf:.2f} ➔ {b_res['profit_factor']:.2f}, "
-                f"WR {cur_wr:.1f}% ➔ {b_res['win_rate']:.1f}% & Lãi ròng +${b_res['net_profit']:.2f}!"
+                f"{m1_warn_prefix}{', '.join(best_cand['change_notes'])} ➔ Giúp nâng PF {cur_pf:.2f} ➔ {b_res['profit_factor']:.2f}, "
+                f"WR {cur_wr:.1f}% ➔ {b_res['win_rate']:.1f}%, MaxDD {cur_dd:.1f}% ➔ {b_res['max_dd_pct']:.1f}% & Lãi ròng +${b_res['net_profit']:.2f}!"
             )
         else:
-            param_note = f"Có thể bấm [🧬 Đua Top 11 Chiến Thuật] hoặc dùng Siêu Tổng Hợp AI (Điểm >= 74, R:R 1:2.5) để nâng thêm biên an toàn PF."
+            param_note = f"Nếu chưa biết chọn Khung Nến hay Phương Pháp nào, hãy bấm [🤖 AI Tự Chọn Phương Pháp & Khung Nến Tối Ưu] để AI tự quét chéo toàn bộ!"
     else:
         grade = "CAUTION"
         badge_vn = "🔴 CẤU HÌNH ĐANG ÂM TRONG CHU KỲ NÀY — KHÔNG NÊN ÁP DỤNG NGAY"
         if has_upgrade and float(b_res.get("net_profit", -1.0)) > cur_net:
             param_note = (
-                f"Phương án cứu hộ: {', '.join(best_cand['change_notes'])} ➔ Đảo chiều kết quả lên "
-                f"PF {b_res['profit_factor']:.2f} | WR {b_res['win_rate']:.1f}% | Lãi ${b_res['net_profit']:+.2f}!"
+                f"Phương án cứu hộ AI tự dò đa khung: {', '.join(best_cand['change_notes'])} ➔ Đảo chiều kết quả lên "
+                f"PF {b_res['profit_factor']:.2f} | WR {b_res['win_rate']:.1f}% | MaxDD {b_res['max_dd_pct']:.1f}% | Lãi ${b_res['net_profit']:+.2f}!"
             )
         else:
             best_cand["strategy_method"] = "AI_SUPER_SYNTHESIS"
+            best_cand["tf_mode"] = "M15" if "M15" in cand_tfs else cand_tfs[0]
             best_cand["min_confluence_score"] = max(74, int(min_confluence_score))
             best_cand["rr_ratio"] = 2.5
             has_upgrade = True
-            param_note = "Khuyến nghị chuyển về [👑 0. SIÊU PHƯƠNG PHÁP TỔNG HỢP AI] ở Khung M15, Điểm hội tụ >= 74, R:R 1:2.5!"
+            param_note = f"Khuyến nghị chuyển về [👑 0. SIÊU PHƯƠNG PHÁP TỔNG HỢP AI] ở Khung {best_cand['tf_mode']}, Điểm hội tụ >= 74, R:R 1:2.5!"
 
     bullets = [
-        f"🎯 Chỉ Số & Phương Pháp: {param_note}",
+        f"🎯 Phương Pháp & Khung Nến AI Chọn: {param_note}",
         f"🌐 Lọc Danh Mục Mã: {weak_note}",
         f"🛡️ Quản Trị Vốn & Sụt Giảm: {risk_note}",
         f"🕒 Giờ Vàng Thực Chiến: {session_note}",
@@ -1859,26 +1965,41 @@ def compare_all_strategies_backtest(
     use_trailing_stop: bool = True,
     trailing_trigger_r: float = 1.5,
     max_open_trades: int = 3,
-    evolve_ai_on_best: bool = True,
+    evolve_ai_on_best: bool = False,
     tf_mode: str = "AUTO",
+    auto_optimize_timeframes: bool = True,
     progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> Dict:
     """
-    Quy trình AI Học Tập Đa Chiến Thuật & Tổng Hợp Thành 1 Siêu Phương Pháp (AI_SUPER_SYNTHESIS):
-    1. Chạy thử nghiệm 10 phương pháp thành phần để tìm ưu/nhược điểm trên từng cặp tiền & khung giờ.
-    2. Cho AI hấp thụ kinh nghiệm từ các phương pháp thành phần để đúc kết Công Thức Siêu Tổng Hợp.
-    3. Chạy kiểm định Siêu Phương Pháp Tổng Hợp AI (AI_SUPER_SYNTHESIS) với Lãi Kép Toàn Phần và xếp hạng!
+    Quy trình AI Tự Động Quét Chéo Đa Khung Nến (M5 / M15 / H1) × 7 Chiến Thuật Tinh Hoa (Dành cho người dùng chưa biết chọn Khung hay Phương Pháp nào):
+    1. Tự động xác định các Khung Nến chuẩn Acc Real phù hợp với độ dài chu kỳ (loại bỏ nhiễu Spread M1).
+    2. Chạy kiểm định toàn bộ tổ hợp [Phương Pháp × Khung Nến] với vốn thực tế & Lãi Kép.
+    3. Xếp hạng theo Điểm Chất Lượng Thực Chiến (kết hợp Lợi nhuận ròng, Profit Factor, Winrate, MaxDD & cỡ mẫu thống kê)
+       để tự động chọn ra Cặp [Phương Pháp + Khung Nến] số #1 đồng bộ sang cả Backtest và Live!
     """
-    results_by_method = {}
-    rankings = []
+    results_by_method: Dict[str, Dict] = {}
+    best_quality_per_method: Dict[str, float] = {}
+    rankings: List[Dict] = []
 
-    component_keys = [k for k in STRATEGY_METHODS.keys() if k != "AI_SUPER_SYNTHESIS"]
-    total_steps = len(component_keys) + 1
-    for m_idx, method_key in enumerate(component_keys):
+    if auto_optimize_timeframes:
+        candidate_tfs = get_candidate_timeframes_for_horizon(days)
+    else:
+        eff_single_tf = resolve_effective_tf_mode(days, tf_mode, "AI_SUPER_SYNTHESIS")
+        candidate_tfs = [eff_single_tf]
+
+    method_keys = list(STRATEGY_METHODS.keys())
+    eval_grid: List[Tuple[str, str]] = [(m_k, c_tf) for c_tf in candidate_tfs for m_k in method_keys]
+    total_steps = max(1, len(eval_grid))
+
+    for step_idx, (method_key, cand_tf) in enumerate(eval_grid):
         method_name = STRATEGY_METHODS[method_key]
+        short_m = method_name.split("(")[0].strip()
         if progress_cb:
-            pct = 4 + int((m_idx / total_steps) * 82)
-            progress_cb(pct, f"🧬 [{m_idx + 1}/{total_steps}] Đang kiểm định {method_name.split('(')[0].strip()}...")
+            pct = 4 + int((step_idx / total_steps) * 86)
+            progress_cb(
+                pct,
+                f"🤖 [{step_idx + 1}/{total_steps}] AI đang dò chéo Khung {cand_tf} × {short_m}...",
+            )
         res = run_real_market_backtest(
             symbols=symbols,
             days=days,
@@ -1897,14 +2018,27 @@ def compare_all_strategies_backtest(
             random_window=False,
             strategy_method=method_key,
             save_ai_state=False,
-            tf_mode=tf_mode,
+            tf_mode=cand_tf,
+            progress_cb=None,
+            compute_recommendation=False,
         )
-        results_by_method[method_key] = res
+        eff_res_tf = str(res.get("tf_mode", cand_tf)).upper()
+        combo_key = f"{method_key}@{eff_res_tf}"
+        if combo_key in results_by_method:
+            continue
+        q_score = _score_backtest_quality(res, days=days)
+        results_by_method[combo_key] = res
+        if method_key not in best_quality_per_method or q_score > best_quality_per_method[method_key]:
+            best_quality_per_method[method_key] = q_score
+            results_by_method[method_key] = res
+
         rankings.append(
             {
+                "combo_key": combo_key,
                 "method_key": method_key,
                 "method_name": method_name,
-                "tf_mode": res.get("tf_mode", "M15"),
+                "tf_mode": eff_res_tf,
+                "quality_score": q_score,
                 "total_trades": res.get("total_trades", 0),
                 "wins": res.get("wins", 0),
                 "losses": res.get("losses", 0),
@@ -1922,60 +2056,51 @@ def compare_all_strategies_backtest(
             }
         )
 
-    # Sau khi quét các phương pháp thành phần ➔ Chạy và huấn luyện SIÊU PHƯƠNG PHÁP TỔNG HỢP AI (AI_SUPER_SYNTHESIS)
-    if progress_cb:
-        progress_cb(88, "👑 Đang tổng hợp & kiểm định SIÊU PHƯƠNG PHÁP TỔNG HỢP AI...")
-    synth_res = run_real_market_backtest(
-        symbols=symbols,
-        days=days,
-        initial_capital=initial_capital,
-        risk_pct=risk_pct,
-        rr_ratio=rr_ratio,
-        use_ai_learning=use_ai_learning,
-        force_refresh=False,
-        min_confluence_score=min_confluence_score,
-        atr_sl_multiplier=atr_sl_multiplier,
-        use_breakeven=use_breakeven,
-        breakeven_trigger_r=breakeven_trigger_r,
-        use_trailing_stop=use_trailing_stop,
-        trailing_trigger_r=trailing_trigger_r,
-        max_open_trades=max_open_trades,
-        random_window=False,
-        strategy_method="AI_SUPER_SYNTHESIS",
-        save_ai_state=evolve_ai_on_best,
-        tf_mode=tf_mode,
+    rankings.sort(
+        key=lambda x: (x.get("quality_score", -999.0), x.get("net_profit", 0.0), x.get("profit_factor", 0.0)),
+        reverse=True,
     )
-    results_by_method["AI_SUPER_SYNTHESIS"] = synth_res
-    rankings.append(
-        {
-            "method_key": "AI_SUPER_SYNTHESIS",
-            "method_name": STRATEGY_METHODS["AI_SUPER_SYNTHESIS"],
-            "tf_mode": synth_res.get("tf_mode", "M15"),
-            "total_trades": synth_res.get("total_trades", 0),
-            "wins": synth_res.get("wins", 0),
-            "losses": synth_res.get("losses", 0),
-            "win_rate": synth_res.get("win_rate", 0.0),
-            "raw_win_rate": synth_res.get("raw_win_rate", synth_res.get("win_rate", 0.0)),
-            "final_balance": synth_res.get("final_balance", initial_capital),
-            "net_profit": synth_res.get("net_profit", 0.0),
-            "roi_pct": synth_res.get("roi_pct", 0.0),
-            "profit_factor": synth_res.get("profit_factor", 0.0),
-            "raw_profit_factor": synth_res.get("raw_profit_factor", synth_res.get("profit_factor", 0.0)),
-            "max_dd_pct": synth_res.get("max_dd_pct", 0.0),
-            "total_r": synth_res.get("total_r", 0.0),
-            "ai_veto_count": synth_res.get("ai_veto_count", 0),
-            "ai_veto_accuracy": synth_res.get("ai_veto_accuracy", 0.0),
-        }
-    )
-
-    rankings.sort(key=lambda x: (x["profit_factor"], x["net_profit"]), reverse=True)
     for idx, item in enumerate(rankings):
         item["rank"] = idx + 1
 
-    best_key = rankings[0]["method_key"] if rankings else "AI_SUPER_SYNTHESIS"
-    best_res = results_by_method.get(best_key, synth_res)
+    best_row = rankings[0] if rankings else {"method_key": "AI_SUPER_SYNTHESIS", "tf_mode": "M15", "combo_key": "AI_SUPER_SYNTHESIS@M15"}
+    best_key = str(best_row["method_key"])
+    best_tf = str(best_row.get("tf_mode", "M15"))
+    best_combo_key = str(best_row.get("combo_key", f"{best_key}@{best_tf}"))
+
+    if evolve_ai_on_best:
+        if progress_cb:
+            progress_cb(91, f"🧠 Đang cập nhật bộ nhớ AI trên cấu hình Quán Quân ({best_tf})...")
+        evolved_res = run_real_market_backtest(
+            symbols=symbols,
+            days=days,
+            initial_capital=initial_capital,
+            risk_pct=risk_pct,
+            rr_ratio=rr_ratio,
+            use_ai_learning=use_ai_learning,
+            force_refresh=False,
+            min_confluence_score=min_confluence_score,
+            atr_sl_multiplier=atr_sl_multiplier,
+            use_breakeven=use_breakeven,
+            breakeven_trigger_r=breakeven_trigger_r,
+            use_trailing_stop=use_trailing_stop,
+            trailing_trigger_r=trailing_trigger_r,
+            max_open_trades=max_open_trades,
+            random_window=False,
+            strategy_method=best_key,
+            save_ai_state=True,
+            tf_mode=best_tf,
+            progress_cb=None,
+            compute_recommendation=False,
+        )
+        results_by_method[best_combo_key] = evolved_res
+        results_by_method[best_key] = evolved_res
+
+    best_res = results_by_method.get(best_combo_key) or results_by_method.get(best_key, {})
+    synth_res = results_by_method.get(f"AI_SUPER_SYNTHESIS@{best_tf}") or results_by_method.get("AI_SUPER_SYNTHESIS", best_res)
+
     if progress_cb:
-        progress_cb(95, "💡 Đang lập Phương Án Gợi Ý Tối Ưu nhất sau giải đấu chiến thuật...")
+        progress_cb(95, "💡 Đang lập Phương Án Gợi Ý Tối Ưu nhất sau khi quét chéo Đa Khung Nến...")
     if best_res and "error" not in best_res:
         best_res["recommendation"] = generate_post_backtest_recommendation(
             base_res=best_res,
@@ -1993,17 +2118,21 @@ def compare_all_strategies_backtest(
             trailing_trigger_r=trailing_trigger_r,
             max_open_trades=max_open_trades,
             strategy_method=best_key,
-            tf_mode=best_res.get("tf_mode", tf_mode),
+            tf_mode=best_tf,
             tournament_rankings=rankings,
         )
     if progress_cb:
-        progress_cb(100, "✅ Hoàn tất Đua Top Chiến Thuật & Đề xuất Phương Án Chuẩn Nhất!")
+        progress_cb(100, f"✅ AI đã tự động chọn Quán Quân #{1}/{len(rankings)}: Khung {best_tf} • {STRATEGY_METHODS.get(best_key, best_key).split('(')[0].strip()}!")
 
     return {
         "days": days,
         "initial_capital": initial_capital,
+        "tested_timeframes": candidate_tfs,
+        "total_combinations": len(rankings),
         "rankings": rankings,
         "best_method": best_key,
+        "best_tf": best_tf,
+        "best_combo_key": best_combo_key,
         "best_method_name": STRATEGY_METHODS.get(best_key, best_key),
         "best_result": best_res,
         "synth_result": synth_res,
@@ -2157,8 +2286,10 @@ def run_multi_horizon_progressive_training(
     }
 
 
-def scan_live_demo_market(symbols: List[str], config) -> List[Dict]:
+def scan_live_demo_market(symbols: List[str], config, allow_network_fetch: bool = False) -> List[Dict]:
     """Quét nến thực tế kết hợp chấm điểm AI Pattern, tỉ lệ Win % dự kiến & báo cáo lý do Đạt/Chặn đầy đủ"""
+    if not allow_network_fetch and not os.path.exists(CACHE_FILE):
+        return []
     raw_cache = load_or_fetch_market_data(symbols, force_refresh=False)
     ai_engine = AISelfLearningEngine()
     news_guard = NewsAndShockGuard(
@@ -2201,10 +2332,41 @@ def scan_live_demo_market(symbols: List[str], config) -> List[Dict]:
         spread_pips = float(spec_s.get("typical_spread", 1.2))
         eff_max_spread = float(spec_s.get("max_spread", getattr(config, "max_spread_pips", 3.5)))
 
-        entry_tf = "M15"
+        tf_pref = str(getattr(config, "backtest_tf_mode", "AUTO") or "AUTO").upper()
+        sens_m = str(getattr(config, "sensitivity_mode", "BALANCED_SNIPER") or "BALANCED_SNIPER").upper()
+        if tf_pref in ("M1", "M5", "M15", "H1"):
+            entry_tf = "M15" if (cap_usd < 150.0 and tf_pref == "M1") else tf_pref
+        elif sens_m == "ACTIVE_WAVE":
+            entry_tf = "M5"
+        else:
+            cfg_etf = str(getattr(config, "entry_timeframe", "M15") or "M15").upper()
+            entry_tf = cfg_etf if cfg_etf in ("M5", "M15", "H1") else "M15"
+
+        df_entry = df_pack.get(entry_tf.lower())
+        if df_entry is None or len(df_entry) < 210:
+            entry_tf = "M15"
+            df_entry = df_m15
+        else:
+            df_entry = df_entry.tail(450).reset_index(drop=True)
+
+        if entry_tf == "M1":
+            df_trend = df_m15.tail(450).reset_index(drop=True)
+        elif entry_tf == "H1":
+            df_h4_res = (
+                df_h1.tail(1200)
+                .set_index("time")
+                .resample("4h")
+                .agg({"open": "first", "high": "max", "low": "min", "close": "last", "tick_volume": "sum"})
+                .dropna()
+                .reset_index()
+            )
+            df_trend = df_h4_res if len(df_h4_res) >= 210 else df_h1.tail(450).reset_index(drop=True)
+        else:
+            df_trend = df_h1.tail(450).reset_index(drop=True)
+
         sig = analyze_multi_timeframe(
-            df_h1=df_h1,
-            df_m15=df_m15,
+            df_h1=df_trend,
+            df_m15=df_entry,
             symbol=s,
             pip_size=pip_size,
             min_score=eff_min_score,
@@ -2231,8 +2393,8 @@ def scan_live_demo_market(symbols: List[str], config) -> List[Dict]:
             sub_w, sub_bonus, sub_tag = ai_engine.evaluate_sub_method_weight(sub_method, s, now_utc_hour)
 
         ict_off = compute_ict_b2_context(
-            df_m15=df_m15,
-            df_h1=df_h1,
+            df_m15=df_entry,
+            df_h1=df_trend,
             direction=eval_dir,
             entry_price=float(sig.entry_price),
             pip_size=pip_size,
@@ -2387,12 +2549,19 @@ def scan_live_demo_market(symbols: List[str], config) -> List[Dict]:
                 "score": display_score,
                 "direction": sig.direction,
                 "candidate_direction": getattr(sig, "candidate_direction", eval_dir),
+                "technical_ready": bool(technical_ready),
                 "approved": bool(ai_eval["approved"]),
                 "can_enter": False,
                 "decision_label": decision_label,
                 "est_winrate": est_winrate,
                 "raw_empirical_wr": float(ai_eval.get("raw_empirical_wr", est_winrate)),
                 "neural_winrate": float(ai_eval.get("neural_winrate", est_winrate)),
+                "ai_confidence": float(ai_eval.get("ai_confidence", est_winrate)),
+                "ai_risk_mult": float(ai_eval.get("risk_multiplier", 1.0)),
+                "ai_note": str(ai_eval.get("ai_note", "")),
+                "sub_method": str(sub_method),
+                "ai_passed_factors": list(ai_passed),
+                "ai_failed_factors": list(ai_failed),
                 "winrate_detail": winrate_detail,
                 "sl_pips": sig.sl_pips,
                 "tp_pips": sig.tp_pips,

@@ -1,20 +1,43 @@
 import ctypes
 import datetime
+import faulthandler
 import os
 import sys
 import time
 import traceback
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(BASE_DIR)
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
-if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+STARTUP_ERROR_LOG = os.path.join(BASE_DIR, "startup_error.log")
+
+if sys.stdout is None:
+    try:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+elif hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+
+if sys.stderr is None:
+    try:
+        sys.stderr = open(STARTUP_ERROR_LOG, "a", encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+elif hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+try:
+    if sys.stderr is not None:
+        faulthandler.enable(file=sys.stderr, all_threads=True)
+except Exception:
+    pass
 
 WINDOW_TITLE = (
     "👑 APEX SNIPER VIP (Bản Cá Nhân) | Lãi Kép Tự Động Exness Real & Bắn Tỉa Đa Khung"
@@ -40,11 +63,12 @@ def _activate_existing_window() -> bool:
         return False
     try:
         user32 = ctypes.windll.user32
-        hwnd = user32.FindWindowW(None, WINDOW_TITLE)
-        if hwnd:
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user32.SetForegroundWindow(hwnd)
-            return True
+        for candidate_title in (f"{WINDOW_TITLE} - {APP_DISPLAY_NAME}", f"{WINDOW_TITLE} — {APP_DISPLAY_NAME}", WINDOW_TITLE):
+            hwnd = user32.FindWindowW(None, candidate_title)
+            if hwnd:
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+                return True
     except Exception:
         pass
     return False
@@ -70,13 +94,23 @@ def _acquire_single_instance() -> bool:
 
 
 def _log_startup_error(exc: BaseException):
+    tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     try:
-        err_path = os.path.join(BASE_DIR, "startup_error.log")
-        with open(err_path, "a", encoding="utf-8") as f:
+        with open(STARTUP_ERROR_LOG, "a", encoding="utf-8") as f:
             f.write(f"\n[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Fatal startup error:\n")
-            f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+            f.write(tb_text)
     except Exception:
         pass
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                0,
+                f"Không thể khởi động APEX SNIPER VIP:\n\n{type(exc).__name__}: {exc}\n\nChi tiết đã ghi vào startup_error.log.",
+                APP_DISPLAY_NAME,
+                0x10,
+            )
+        except Exception:
+            pass
 
 
 def main():
@@ -94,8 +128,19 @@ def main():
             except Exception:
                 pass
 
-        from PySide6.QtWidgets import QApplication
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication, QDialog
         from PySide6.QtGui import QIcon
+
+        try:
+            QApplication.setHighDpiScaleFactorRoundingPolicy(
+                Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+            )
+        except Exception:
+            pass
+
+        from auth_license import AuthAndServerSyncManager
+        from login_dialog import LoginGateDialog
         from gui_app import MT5AutoTraderWindow
 
         app = QApplication(sys.argv)
@@ -106,10 +151,23 @@ def main():
             ico_path = os.path.join(BASE_DIR, "app_icon.ico")
         if os.path.exists(ico_path):
             app.setWindowIcon(QIcon(ico_path))
-        window = MT5AutoTraderWindow()
+
+        # Cổng Đăng Nhập & Đồng Bộ Bản Quyền Server (Bắt buộc nhận sự đồng ý mới mở App)
+        auth_mgr = AuthAndServerSyncManager()
+        ok_resume, _ = auth_mgr.try_auto_resume_session()
+        if not ok_resume:
+            login_dlg = LoginGateDialog(auth_mgr)
+            if os.path.exists(ico_path):
+                login_dlg.setWindowIcon(QIcon(ico_path))
+            if login_dlg.exec() != QDialog.Accepted:
+                sys.exit(0)
+
+        window = MT5AutoTraderWindow(auth_manager=auth_mgr)
         if os.path.exists(ico_path):
             window.setWindowIcon(QIcon(ico_path))
-        window.show()
+        window.showMaximized()
+        window.raise_()
+        window.activateWindow()
         sys.exit(app.exec())
     except SystemExit:
         raise
