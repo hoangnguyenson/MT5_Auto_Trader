@@ -37,7 +37,12 @@ from PySide6.QtCore import Qt, QTimer, QThread, Signal
 from PySide6.QtGui import QColor, QTextCursor
 
 from auth_license import AuthAndServerSyncManager, PING_INTERVAL_SECONDS
-from login_dialog import LoginGateDialog, AccountLicenseDialog, ServerPingWorker
+from login_dialog import (
+    AccountLicenseDialog,
+    InAppAccountAndPlansPanel,
+    LoginGateDialog,
+    ServerPingWorker,
+)
 
 from config import (
     BotConfig,
@@ -59,6 +64,7 @@ from backtest_engine import (
     scan_live_demo_market,
 )
 from ai_learner import AISelfLearningEngine
+from onboarding_tour import OnboardingTourOverlay, should_auto_show_onboarding
 
 
 def _detect_low_spec_machine() -> bool:
@@ -319,6 +325,15 @@ QTextEdit {
     font-family: 'Consolas', monospace;
     font-size: 12px;
 }
+QToolTip {
+    background-color: #140d2b;
+    color: #f8fafc;
+    border: 2px solid #a855f7;
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-family: 'Segoe UI', Arial, sans-serif;
+    font-size: 12px;
+}
 """
 
 
@@ -391,14 +406,20 @@ class MT5AutoTraderWindow(QMainWindow):
 
         self.server_ping_timer = QTimer(self)
         self.server_ping_timer.timeout.connect(self._trigger_server_ping)
-        self.server_ping_timer.start(max(15, int(PING_INTERVAL_SECONDS)) * 1000)
-        self._apply_auth_entitlements_to_engine()
-        self._refresh_account_server_pill()
+        self.server_ping_timer.start(max(30, int(self.auth_manager.get_ping_interval_seconds())) * 1000)
+        self._apply_subscription_tier_ui_locks()
 
-        # Mở mặc định ở Tab 2 (Giao Dịch Thực Tế Exness MT5 Live) nếu đã kết nối MT5, để thấy ngay Radar & Nhịp tim!
-        self.tabs.setCurrentIndex(1)
-        self._try_auto_connect_on_startup()
-        QTimer.singleShot(1200, self._trigger_server_ping)
+        # Nếu chưa đăng nhập hoặc đã hết hạn gói -> Mở ngay Tab 4 (Đăng Nhập • 7 Ngày Dùng Thử • Gia Hạn Gói) bên trong Tool!
+        if not self.auth_manager.authenticated or self.auth_manager.is_expired:
+            self._try_auto_connect_on_startup()
+            self.tabs.setCurrentIndex(3)
+        else:
+            self.tabs.setCurrentIndex(1)
+            self._try_auto_connect_on_startup()
+        if self.auth_manager.authenticated:
+            QTimer.singleShot(900, self._trigger_server_ping)
+        self._onboarding_overlay = None
+        QTimer.singleShot(650, self._maybe_launch_first_time_onboarding_tour)
 
     def _detect_compact_screen(self) -> bool:
         scr = QApplication.primaryScreen()
@@ -534,25 +555,38 @@ class MT5AutoTraderWindow(QMainWindow):
         self.lbl_strategy_badge.setStyleSheet("color: #38bdf8; font-weight: bold; border: none;")
         self._lock_dynamic_label(self.lbl_strategy_badge)
 
-        self.btn_account_server = QPushButton("👤 Tài Khoản / Server")
-        self.btn_account_server.setFixedWidth(174)
+        self.btn_account_server = QPushButton("🔐 Đăng Nhập / Gói 7N")
+        self.btn_account_server.setFixedWidth(186)
         self.btn_account_server.setStyleSheet(
             "background-color: #312e81; color: #fde047; border: 1px solid #818cf8; padding: 4px 8px; font-size: 11.5px;"
         )
-        self.btn_account_server.clicked.connect(self.open_account_license_dialog)
+        self.btn_account_server.clicked.connect(lambda: self.tabs.setCurrentIndex(3))
 
         self.btn_connect = QPushButton("🔌 Kết Nối MT5")
         self.btn_connect.setFixedWidth(124)
+        self.btn_connect.setToolTip(
+            "<b>🔌 Kết Nối Trực Tiếp MetaTrader 5:</b><br>"
+            "• Tự động liên kết với phần mềm MT5 đang mở trên máy.<br>"
+            "• Tự động nhận diện Sàn (Exness, ICMarkets...) hoặc Quỹ Prop Firm (FTMO, The5ers, FundedNext...) để kích hoạt luật bảo vệ vốn!"
+        )
         self.btn_connect.setStyleSheet("background-color: #0284c7; padding: 5px 8px;")
         self.btn_connect.clicked.connect(self.toggle_connection)
 
         self.btn_auto = QPushButton("▶️ BẬT AUTO TRADE")
         self.btn_auto.setFixedWidth(205)
+        self.btn_auto.setToolTip(
+            "<b>▶️ Bật / Tạm Dừng Giao Dịch Tự Động AI 18D:</b><br>"
+            "• Khi bật, AI quét tín hiệu mỗi 5 giây, tự tính Lot lãi kép chuẩn rủi ro %, tự chặn bẫy Spread/Tin đỏ và tự dời SL hòa vốn (BE) + Trailing Stop!"
+        )
         self.btn_auto.setStyleSheet("background-color: #0d9488; padding: 5px 8px;")
         self.btn_auto.clicked.connect(self.toggle_auto_trade)
 
         self.btn_panic = QPushButton("🛑 Đóng Khẩn")
         self.btn_panic.setFixedWidth(110)
+        self.btn_panic.setToolTip(
+            "<b>🛑 Cầu Chì Đóng Khẩn Cấp (Panic Close):</b><br>"
+            "• Bấm 1 chạm để đóng toàn bộ các lệnh đang mở trên MT5 và tạm dừng Auto-Trade ngay lập tức khi có biến động bất thường."
+        )
         self.btn_panic.setStyleSheet("background-color: #dc2626; padding: 5px 8px;")
         self.btn_panic.clicked.connect(self.panic_close_all)
 
@@ -594,34 +628,47 @@ class MT5AutoTraderWindow(QMainWindow):
         self.ai_global_strip = QFrame()
         self.ai_global_strip.setFixedHeight(34 if self._compact_screen else 38)
         self.ai_global_strip.setStyleSheet(
-            "QFrame { background-color: #171130; border: 2px solid #8b5cf6; border-radius: 7px; padding: 1px 6px; }"
+            "QFrame { background-color: #190f36; border: 2px solid #a855f7; border-radius: 7px; padding: 1px 6px; }"
         )
         ai_strip_row = QHBoxLayout(self.ai_global_strip)
         ai_strip_row.setContentsMargins(6, 2, 6, 2)
         ai_strip_row.setSpacing(6)
 
-        self.lbl_ai_core_pill = QLabel("🧠 AI QUANT 18D")
+        self.lbl_ai_core_pill = QLabel("🧠 SIÊU AI 18D")
+        self.lbl_ai_core_pill.setToolTip(
+            "<b>🧠 Lõi Trí Tuệ Nhân Tạo AI Quant 18 Chiều:</b><br>"
+            "• Kết hợp <b>LightGBM 280 Cây Quyết Định</b> + <b>Mạng Nơ-ron PyTorch Self-Attention</b>.<br>"
+            "• Tự động chấm điểm xác suất thắng (AI Win %), chặn bẫy quét thanh khoản và tự học sửa sai từ lịch sử lệnh!"
+        )
         self.lbl_ai_core_pill.setStyleSheet(
-            "background-color: #6d28d9; color: #fde047; border: 1px solid #c084fc; "
+            "background-color: #7e22ce; color: #fde047; border: 1.5px solid #fde047; "
             "border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: bold;"
         )
 
         self.lbl_ai_core_badges = QLabel(
             "🌲 <b>LightGBM</b> • 🧬 <b>PyTorch 18D</b>"
         )
-        self.lbl_ai_core_badges.setStyleSheet("color: #e9d5ff; font-size: 11.5px; border: none;")
+        self.lbl_ai_core_badges.setStyleSheet("color: #f3e8ff; font-size: 11.5px; border: none;")
         self._lock_dynamic_label(self.lbl_ai_core_badges)
-        self.lbl_ai_core_badges.setMaximumWidth(330)
+        self.lbl_ai_core_badges.setMaximumWidth(310)
 
         self.lbl_global_ai_hint = QLabel("💡 <b>GỢI Ý AI:</b> Đang tổng hợp dữ liệu thị trường & cấu hình tối ưu...")
+        self.lbl_global_ai_hint.setToolTip(
+            "<b>💡 Thanh Gợi Ý AI Toàn Cục:</b><br>"
+            "• Luôn túc trực ở đầu phần mềm để báo ngay khi AI phát hiện Khung Nến, Tỷ lệ R:R hoặc Phương Pháp tốt hơn cấu hình hiện tại!"
+        )
         self.lbl_global_ai_hint.setStyleSheet(
-            "background-color: #261c4a; color: #fde047; border: 1px solid #a855f7; "
+            "background-color: #2e1065; color: #fde047; border: 1px solid #c084fc; "
             "border-radius: 5px; padding: 2px 8px; font-size: 11.5px;"
         )
         self._lock_dynamic_label(self.lbl_global_ai_hint)
 
         self.btn_global_ai_apply = QPushButton("✅ Cấu Hình Chuẩn")
-        self.btn_global_ai_apply.setFixedWidth(148)
+        self.btn_global_ai_apply.setFixedWidth(144)
+        self.btn_global_ai_apply.setToolTip(
+            "<b>✨ Áp Dụng Gợi Ý Tối Ưu Của AI (1-Click):</b><br>"
+            "• Khi nút này sáng vàng/xanh, bấm 1 chạm để tự động cập nhật toàn bộ thông số tối ưu AI vừa tìm được sang cả Backtest & Live MT5!"
+        )
         self.btn_global_ai_apply.setStyleSheet(
             "background-color: #1e293b; color: #86efac; border: 1px solid #16a34a; "
             "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
@@ -631,11 +678,12 @@ class MT5AutoTraderWindow(QMainWindow):
 
         self.btn_global_ai_autofind = QPushButton("🤖 AI Tự Chọn Khung & PP")
         self.btn_global_ai_autofind.setToolTip(
-            "Chưa biết nên dùng Khung Nến hay Phương Pháp nào?\n"
-            "Bấm 1 chạm để AI tự quét chéo 7 Phương Pháp × Đa Khung Nến (M5/M15/H1) và tự chọn cấu hình tối ưu nhất!"
+            "<b>🤖 AI Tự Đua Top Chọn Khung Nến & Phương Pháp:</b><br>"
+            "• Chưa biết nên dùng Khung Nến hay Phương Pháp nào?<br>"
+            "• Bấm 1 chạm để AI tự quét chéo <b>7 Phương Pháp × Đa Khung Nến (M5/M15/H1)</b> và tự chọn cấu hình tối ưu nhất!"
         )
         self.btn_global_ai_autofind.setStyleSheet(
-            "background-color: #059669; color: #ffffff; border: 1px solid #fde047; "
+            "background-color: #059669; color: #ffffff; border: 1.5px solid #fde047; "
             "border-radius: 5px; padding: 3px 9px; font-size: 11px; font-weight: bold;"
         )
         self.btn_global_ai_autofind.clicked.connect(
@@ -645,23 +693,39 @@ class MT5AutoTraderWindow(QMainWindow):
             )
         )
 
-        self.btn_jump_prop_cfg = QPushButton("🏛️ Trade Quỹ / Luật Sàn")
+        self.btn_jump_prop_cfg = QPushButton("🏛️ Trade Quỹ")
         self.btn_jump_prop_cfg.setToolTip(
-            "Mở bảng Tự Động Nhận Diện Quỹ Prop Firm (FTMO, The5ers, FundedNext, FundingPips...) / Sàn MT5\n"
-            "& Tự cấu hình Luật Bảo Vệ Quỹ (Daily DD, Max DD, Target Pass, Tin Đỏ, BE/Trailing)!"
+            "<b>🏛️ Tự Động Nhận Diện & Bảo Vệ Luật Quỹ Prop Firm:</b><br>"
+            "• Tự nhận diện FTMO, The5ers, FundedNext, FundingPips, Exness...<br>"
+            "• Tự khóa phanh Daily Drawdown, Max Drawdown & Lá chắn Tin Đỏ 3 tầng!"
         )
         self.btn_jump_prop_cfg.setStyleSheet(
             "background-color: #0c4a6e; color: #7dd3fc; border: 1px solid #38bdf8; "
-            "border-radius: 5px; padding: 3px 9px; font-size: 11px; font-weight: bold;"
+            "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
         )
         self.btn_jump_prop_cfg.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
 
         self.btn_jump_ai_tab = QPushButton("🧠 Trung Tâm AI")
+        self.btn_jump_ai_tab.setToolTip(
+            "<b>🧠 Mở Trung Tâm Bộ Não AI 18D:</b><br>"
+            "• Xem trọng số 18 chiều chỉ báo AI đang ưu tiên, ký ức tự học sửa sai và cấu hình chi tiết."
+        )
         self.btn_jump_ai_tab.setStyleSheet(
-            "background-color: #3b0764; color: #f0abfc; border: 1px solid #c084fc; "
-            "border-radius: 5px; padding: 3px 9px; font-size: 11px; font-weight: bold;"
+            "background-color: #4c1d95; color: #fde047; border: 1px solid #e879f9; "
+            "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
         )
         self.btn_jump_ai_tab.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
+
+        self.btn_ai_tour_help = QPushButton("✨ Hướng Dẫn AI")
+        self.btn_ai_tour_help.setToolTip(
+            "<b>✨ Xem Hướng Dẫn Trực Quan (Spotlight Tour):</b><br>"
+            "• Khoanh sáng & giới thiệu nhanh từng phần quan trọng của App và các tính năng nổi bật của AI 18D."
+        )
+        self.btn_ai_tour_help.setStyleSheet(
+            "background-color: #b45309; color: #fef08a; border: 1.5px solid #fde047; "
+            "border-radius: 5px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
+        )
+        self.btn_ai_tour_help.clicked.connect(lambda: self.start_interactive_onboarding_tour(force=True))
 
         ai_strip_row.addWidget(self.lbl_ai_core_pill)
         ai_strip_row.addWidget(self.lbl_ai_core_badges, 1)
@@ -670,15 +734,17 @@ class MT5AutoTraderWindow(QMainWindow):
         ai_strip_row.addWidget(self.btn_global_ai_autofind)
         ai_strip_row.addWidget(self.btn_jump_prop_cfg)
         ai_strip_row.addWidget(self.btn_jump_ai_tab)
+        ai_strip_row.addWidget(self.btn_ai_tour_help)
         main_layout.addWidget(self.ai_global_strip)
 
-        # ==================== 3 TABS TINH GỌN, TÁCH BIỆT RÕ RÀNG ====================
+        # ==================== 4 TABS TINH GỌN (TÍCH HỢP ĐĂNG NHẬP & GÓI GIA HẠN NGAY BÊN TRONG TOOL) ====================
         self.tabs = QTabWidget()
         main_layout.addWidget(self.tabs, 1)
 
         self._build_tab_backtest()
         self._build_tab_live_mt5()
         self._build_tab_ai_and_settings()
+        self._build_tab_account_and_plans()
         self.tabs.currentChanged.connect(self._on_active_tab_changed)
 
     # -------------------------------------------------------------------------
@@ -853,9 +919,13 @@ class MT5AutoTraderWindow(QMainWindow):
         )
         self.btn_multi_horizon.setMinimumWidth(160)
         self.btn_multi_horizon.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.btn_multi_horizon.setToolTip("Huấn luyện sâu AI 18 Chiều qua 12 chu kỳ (1 Tuần ➔ 10 Năm) với LightGBM 280 Cây + PyTorch Self-Attention")
+        self.btn_multi_horizon.setToolTip(
+            "<b>🧠 Huấn Luyện Sâu AI 18 Chiều Đa Chu Kỳ:</b><br>"
+            "• Dạy trực tiếp <b>LightGBM 280 Cây Quyết Định</b> + <b>Mạng Nơ-ron PyTorch Self-Attention</b> qua 12 chu kỳ (1 Tuần ➔ 10 Năm).<br>"
+            "• AI tự ghi nhớ mô hình nến thắng cao và chặn các bẫy quét thanh khoản!"
+        )
         self.btn_multi_horizon.setStyleSheet(
-            "background-color: #6d28d9; color: #fde047; border: 1px solid #c084fc; "
+            "background-color: #6d28d9; color: #fde047; border: 1.5px solid #e879f9; "
             "padding: 6px 8px; font-size: 12px; font-weight: bold;"
         )
         self.btn_multi_horizon.clicked.connect(self.run_multi_horizon_training_view)
@@ -866,10 +936,10 @@ class MT5AutoTraderWindow(QMainWindow):
         self.btn_synthesize.setMinimumWidth(180)
         self.btn_synthesize.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.btn_synthesize.setToolTip(
-            "Dành cho người dùng chưa biết nên chọn Khung Nến hay Phương Pháp nào:\n"
-            "• AI tự động quét chéo toàn bộ 7 Chiến Thuật Tinh Hoa × Đa Khung Nến chuẩn Acc Real (M5, M15, H1).\n"
-            "• Loại bỏ nhiễu Spread của nến M1 và hiện tượng ăn may ít lệnh.\n"
-            "• Tự động chọn & đồng bộ cặp [Phương Pháp + Khung Nến] số #1 sang cả Backtest lẫn Chạy Live MT5!"
+            "<b>🤖 Giải Đấu AI Tự Chọn Cấu Hình Tối Ưu Nhất:</b><br>"
+            "• AI tự động quét chéo toàn bộ <b>7 Chiến Thuật Tinh Hoa × Đa Khung Nến (M5, M15, H1)</b>.<br>"
+            "• Loại bỏ phương án âm tiền, loại bỏ nhiễu Spread nến M1.<br>"
+            "• Tự động chọn & đồng bộ cặp <b>[Phương Pháp + Khung Nến] Hạng #1</b> sang cả Backtest lẫn Chạy Live MT5!"
         )
         self.btn_synthesize.setStyleSheet(
             "background-color: #059669; color: #ffffff; border: 2px solid #fde047; "
@@ -882,14 +952,21 @@ class MT5AutoTraderWindow(QMainWindow):
         self.btn_run_single = QPushButton("⚡ Backtest Nhanh")
         self.btn_run_single.setMinimumWidth(120)
         self.btn_run_single.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.btn_run_single.setToolTip(
+            "<b>⚡ Kiểm Định Lãi Kép Thực Chiến Acc Real:</b><br>"
+            "• Chạy mô phỏng lãi kép trên dữ liệu nến thực tế (đã trừ Spread & Slippage thật) cho Phương Pháp và Khung Nến đang chọn."
+        )
         self.btn_run_single.setStyleSheet("background-color: #2563eb; padding: 6px 10px; font-size: 12px;")
         self.btn_run_single.clicked.connect(self.on_click_run_selected_backtest)
 
         self.chk_use_ai = QCheckBox("🧠 Bật AI Chặn Bẫy")
         self.chk_use_ai.setChecked(True)
-        self.chk_use_ai.setToolTip("Bật bộ não AI 18 Chiều nhận diện mô hình nến & chặn bẫy chỉ số trước khi vào lệnh")
+        self.chk_use_ai.setToolTip(
+            "<b>🧠 Bộ Lọc AI 18D Chặn Bẫy Chỉ Số & Cứu Vốn:</b><br>"
+            "• Khi tích bật, AI kiểm tra xác suất thắng (AI Win %) trước mỗi tín hiệu kỹ thuật để chặn các cú false-breakout / quét SL giả."
+        )
         self.chk_use_ai.setStyleSheet(
-            "background-color: #1e1b4b; color: #fde047; border: 1px solid #a855f7; "
+            "background-color: #2e1065; color: #fde047; border: 1.5px solid #c084fc; "
             "border-radius: 6px; padding: 5px 8px; font-size: 11.5px; font-weight: bold;"
         )
         self.chk_use_ai.stateChanged.connect(lambda _st: self._schedule_incremental_single_backtest())
@@ -934,10 +1011,15 @@ class MT5AutoTraderWindow(QMainWindow):
             "📈 PROFIT FACTOR & KIỂM ĐỊNH DD QUỸ", "PF: 0.00 ➔ 0.00 | Max DD: 0.0%", "#fbbf24"
         )
         card4, self.kpi_ai_gen = self._create_kpi_card(
-            "🧠 TÍNH NĂNG AI CHẶN BẪY & CỨU VỐN", "Gen #1 | Chặn 0 bẫy (0% chuẩn)", "#fde047"
+            "🧠✨ TÍNH NĂNG AI CHẶN BẪY & CỨU VỐN", "Gen #1 | Chặn 0 bẫy (0% chuẩn)", "#fde047"
+        )
+        self.kpi_ai_card = card4
+        card4.setToolTip(
+            "<b>🧠 Thống Kê Sức Mạnh AI Chặn Bẫy Cứu Vốn:</b><br>"
+            "• Hiển thị Thế hệ trí tuệ AI (Gen), tổng số tín hiệu giả / bẫy quét SL mà AI 18D đã chặn thành công và số đơn vị R vốn cứu được!"
         )
         card4.setStyleSheet(
-            "QFrame#KpiCard { background-color: #1f123b; border: 2px solid #a855f7; border-radius: 8px; padding: 4px 8px; }"
+            "QFrame#KpiCard { background-color: #211042; border: 2px solid #c084fc; border-radius: 8px; padding: 4px 8px; }"
         )
         kpi_row.addWidget(card1, 1)
         kpi_row.addWidget(card2, 1)
@@ -948,6 +1030,10 @@ class MT5AutoTraderWindow(QMainWindow):
         # 2.5. Khung CỐ VẤN AI GỢI Ý TỐI ƯU SAU BACKTEST (Cố định chiều cao — Không bao giờ đẩy lệch 2 bảng bên dưới)
         self.rec_frame = QFrame()
         self.rec_frame.setFixedHeight(68 if self._compact_screen else 76)
+        self.rec_frame.setToolTip(
+            "<b>🤖 Hộp Cố Vấn AI Phân Tích & Đề Xuất Tối Ưu:</b><br>"
+            "• Tự động đánh giá mã chủ lực gánh lãi, khung giờ vàng hiệu quả nhất và phát hiện bộ thông số tốt hơn để bấm áp dụng 1 chạm!"
+        )
         self.rec_frame.setStyleSheet(
             "QFrame { background-color: #172013; border: 2px solid #f59e0b; border-radius: 9px; padding: 4px 10px; }"
         )
@@ -1148,8 +1234,12 @@ class MT5AutoTraderWindow(QMainWindow):
         # ==================== BẢNG CỐ VẤN AI TRỰC TIẾP & GỢI Ý HÀNH ĐỘNG (CỐ ĐỊNH CHIỀU CAO) ====================
         self.live_ai_advisor_frame = QFrame()
         self.live_ai_advisor_frame.setFixedHeight(62 if self._compact_screen else 68)
+        self.live_ai_advisor_frame.setToolTip(
+            "<b>🤖 Cố Vấn AI Thực Chiến Thời Gian Thực:</b><br>"
+            "• Tổng hợp trực tiếp điểm hội tụ kỹ thuật + xác suất thắng <b>AI Win %</b> trên toàn bộ danh mục mã để chỉ ra kèo sáng nhất!"
+        )
         self.live_ai_advisor_frame.setStyleSheet(
-            "QFrame { background-color: #171130; border: 2px solid #8b5cf6; border-radius: 9px; padding: 3px 8px; }"
+            "QFrame { background-color: #190f36; border: 2px solid #a855f7; border-radius: 9px; padding: 3px 8px; }"
         )
         live_ai_row = QHBoxLayout(self.live_ai_advisor_frame)
         live_ai_row.setContentsMargins(6, 3, 6, 3)
@@ -1296,7 +1386,13 @@ class MT5AutoTraderWindow(QMainWindow):
         layout.setSpacing(10)
 
         # Cột Trái: Trung Tâm Tính Năng AI, Trọng Số 18D, Gợi Ý Tự Sửa Sai & Ký Ức Đã Học
-        ai_box = QGroupBox("👑 TRUNG TÂM TÍNH NĂNG AI QUANT 18D & KÝ ỨC TỰ HỌC")
+        ai_box = QGroupBox("👑✨ TRUNG TÂM TRÍ TUỆ NHÂN TẠO AI QUANT 18D & KÝ ỨC TỰ HỌC SỬA SAI")
+        self.tab3_ai_box = ai_box
+        ai_box.setStyleSheet(
+            "QGroupBox { border: 2px solid #a855f7; border-radius: 8px; margin-top: 8px; padding-top: 12px; "
+            "font-weight: bold; color: #fde047; background-color: #140e29; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; }"
+        )
         ai_layout = QVBoxLayout(ai_box)
         ai_layout.setSpacing(6)
 
@@ -1385,7 +1481,8 @@ class MT5AutoTraderWindow(QMainWindow):
         right_vbox.setSpacing(8)
 
         # 1. Hộp CHẾ ĐỘ TRADE QUỸ (PROP FIRM) & TỰ ĐỘNG NHẬN DIỆN QUỸ / SÀN MT5
-        prop_box = QGroupBox("🏛️ TRADE QUỸ (PROP FIRM) & TỰ NHẬN DIỆN QUỸ / SÀN MT5")
+        self.prop_box = QGroupBox("🏛️ TRADE QUỸ (PROP FIRM) & TỰ NHẬN DIỆN QUỸ / SÀN MT5")
+        prop_box = self.prop_box
         prop_box.setStyleSheet(
             "QGroupBox { border: 2px solid #0284c7; border-radius: 8px; margin-top: 8px; padding-top: 12px; "
             "font-weight: bold; color: #7dd3fc; background-color: #0c192c; }"
@@ -1638,15 +1735,146 @@ class MT5AutoTraderWindow(QMainWindow):
 
         self.tabs.addTab(tab, "🧠 3. Trung Tâm AI 18D & Cấu Hình Quỹ / Sàn")
 
+    def _build_tab_account_and_plans(self):
+        self.account_plans_panel = InAppAccountAndPlansPanel(self.auth_manager, parent=self)
+        self.account_plans_panel.auth_changed_signal.connect(self._on_in_app_auth_changed)
+        self.account_plans_panel.request_ping_signal.connect(self._trigger_server_ping)
+        self.account_plans_panel.schedule_changed_signal.connect(self._on_ping_schedule_seconds_updated)
+        self.tabs.addTab(
+            self.account_plans_panel,
+            "🔐 4. Đăng Nhập • 7 Ngày Dùng Thử • Gia Hạn Gói",
+        )
+
+    def _maybe_launch_first_time_onboarding_tour(self):
+        """Tự động hiển thị Spotlight & Tooltip giới thiệu các phần quan trọng + tính năng AI ở lần đầu mở App sau khi cài đặt."""
+        if not self.isVisible():
+            return
+        if should_auto_show_onboarding():
+            self.start_interactive_onboarding_tour(force=False)
+
+    def start_interactive_onboarding_tour(self, force: bool = True):
+        """Khởi chạy Tour Spotlight khoanh sáng 7 khu vực cốt lõi & làm nổi bật hệ thống Trí Tuệ Nhân Tạo AI 18D."""
+        if getattr(self, "_onboarding_overlay", None) is not None:
+            try:
+                self._onboarding_overlay.close()
+            except Exception:
+                pass
+            self._onboarding_overlay = None
+
+        origin_tab = self.tabs.currentIndex() if hasattr(self, "tabs") else 0
+
+        tour_steps = [
+            {
+                "tab_index": 3,
+                "is_ai": False,
+                "badge": "🔐 BƯỚC KHỞI ĐẦU QUAN TRỌNG",
+                "title": "1. Đăng Nhập 1-Click • Nhận 7 Ngày Dùng Thử & Link Affiliate 15%",
+                "body_html": (
+                    "• <b>Kích hoạt siêu tốc:</b> Chỉ cần nhập <b>Email + Mật khẩu</b> tại khung này — nếu chưa có tài khoản, Web Server tự động tạo mới & tặng ngay <b>7 Ngày Dùng Thử miễn phí</b>!<br>"
+                    "• <b>Đồng bộ trực tuyến:</b> Phần mềm tự Ping chữ ký số <b>Ed25519</b> kiểm tra hạn dùng hàng giờ/hàng ngày.<br>"
+                    "• <b>Hoa hồng 15% gia hạn Tool:</b> Sau khi đăng nhập, bạn có sẵn <b>Link mời Affiliate riêng</b> — ai đăng ký qua link & mua gói sẽ tự động cộng ngay <b>+15% hoa hồng</b> để bạn bấm đổi thêm ngày sử dụng Tool miễn phí!"
+                ),
+                "target_getter": lambda: [getattr(self.account_plans_panel, "left_box", self.account_plans_panel)],
+            },
+            {
+                "tab_index": None,
+                "is_ai": True,
+                "badge": "🧠 DẢI ĐIỀU HÀNH AI TOÀN CỤC",
+                "title": "2. Thanh Trí Tuệ Nhân Tạo AI Quant 18D Luôn Túc Trực 24/7",
+                "body_html": (
+                    "• Đây là <b>Trung tâm chỉ huy AI xuyên suốt mọi màn hình</b> (kết hợp <b>LightGBM 280 Cây Quyết Định</b> + <b>Mạng Nơ-ron PyTorch Self-Attention</b>).<br>"
+                    "• Ô <b style='color:#fde047;'>💡 GỢI Ý AI</b> liên tục theo dõi hiệu suất và phát sáng báo hiệu ngay khi phát hiện cấu hình tốt hơn.<br>"
+                    "• Bấm <b style='color:#4ade80;'>[🤖 AI Tự Chọn Khung & PP]</b> bất cứ lúc nào để AI tự tìm chiến thuật tối ưu nhất cho bạn!"
+                ),
+                "target_getter": lambda: [self.ai_global_strip],
+            },
+            {
+                "tab_index": 0,
+                "is_ai": True,
+                "badge": "🤖 TÍNH NĂNG AI ĐỘT PHÁ #1",
+                "title": "3. AI Tự Đua Top 7 Chiến Thuật × Đa Khung Nến & Chặn Bẫy Chỉ Số",
+                "body_html": (
+                    "• <b>Chưa biết chọn Khung nến hay Phương pháp nào?</b> Hãy bấm nút viền vàng <b style='color:#fde047;'>[🤖 AI Tự Chọn Phương Pháp & Khung Nến Tối Ưu]</b>: AI sẽ tự động đua Top chéo <b>7 Chiến thuật × Đa khung (M5/M15/H1)</b> và loại bỏ mọi phương án âm tiền.<br>"
+                    "• Nút tím <b style='color:#e879f9;'>[🧠 Huấn Luyện Sâu AI 18D]</b> dạy AI học sâu dữ liệu tới 10 năm.<br>"
+                    "• Luôn tích bật <b style='color:#fde047;'>[🧠 Bật AI Chặn Bẫy]</b> để AI lọc bỏ tín hiệu giả trước khi vào lệnh!"
+                ),
+                "target_getter": lambda: [
+                    self.btn_multi_horizon,
+                    self.btn_synthesize,
+                    self.btn_run_single,
+                    self.chk_use_ai,
+                ],
+            },
+            {
+                "tab_index": 0,
+                "is_ai": True,
+                "badge": "💡 CỐ VẤN AI & CỨU VỐN",
+                "title": "4. Hộp Cố Vấn AI Gợi Ý Tối Ưu & Thống Kê AI Chặn Bẫy Cứu Vốn",
+                "body_html": (
+                    "• Thẻ viền tím <b style='color:#e879f9;'>🧠✨ TÍNH NĂNG AI CHẶN BẪY & CỨU VỐN</b> đo lường chính xác bao nhiêu cú quét Stop-Loss giả đã bị AI chặn lại (+R vốn cứu được).<br>"
+                    "• Khung <b style='color:#fde047;'>🤖 GỢI Ý TỪ AI • CỐ VẤN TỐI ƯU</b> tự động giải phẫu mã gánh lãi, khung giờ vàng và cho phép bấm <b>1 chạm [✨ ÁP DỤNG GỢI Ý AI SANG LIVE]</b>!"
+                ),
+                "target_getter": lambda: [self.kpi_ai_card, self.rec_frame],
+            },
+            {
+                "tab_index": 1,
+                "is_ai": True,
+                "badge": "📡 AI THỰC CHIẾN LIVE MT5",
+                "title": "5. Cố Vấn AI Trực Tiếp & Bảng Radar Chấm Điểm AI Win %",
+                "body_html": (
+                    "• Khi chạy thực chiến trên MT5, <b style='color:#fde047;'>🤖 CỐ VẤN AI LIVE</b> và bảng <b>Radar 11 cột</b> chấm điểm xác suất thắng <b style='color:#4ade80;'>🧠 AI Win %</b> cho từng cặp tiền mỗi 5 giây.<br>"
+                    "• Cột cuối cùng giải thích minh bạch bằng tiếng Việt <b>lý do vì sao AI quyết định Vào lệnh, Đứng chờ hay Chặn bẫy</b>, đồng thời tự động dời SL Hòa vốn (BE) + Trailing Stop gồng lãi!"
+                ),
+                "target_getter": lambda: [self.live_ai_advisor_frame, self.scanner_group],
+            },
+            {
+                "tab_index": 2,
+                "is_ai": True,
+                "badge": "👑 BỘ NÃO AI 18D & TRADE QUỸ",
+                "title": "6. Trung Tâm Ký Ức Tự Học AI 18D & Tự Động Nhận Diện Quỹ Prop Firm",
+                "body_html": (
+                    "• <b>Cột Trái (Viền tím vàng):</b> Hiển thị 4 công nghệ cốt lõi của AI, bảng <b>Trọng số 18 chiều chỉ báo</b> và <b>Ký ức tự sửa sai</b> sau mỗi lệnh.<br>"
+                    "• <b>Cột Phải (Trade Quỹ Prop Firm):</b> Tự động nhận diện <b>FTMO, The5ers, FundedNext, Exness...</b> ngay khi kết nối MT5 để áp cầu chì chống vi phạm Daily/Max Drawdown & tránh Tin Đỏ 3 tầng!"
+                ),
+                "target_getter": lambda: [self.tab3_ai_box],
+            },
+            {
+                "tab_index": -1,
+                "is_ai": False,
+                "badge": "🚀 SẴN SÀNG VẬN HÀNH AN TOÀN",
+                "title": "7. Thanh Điều Khiển 3 Chạm: Kết Nối MT5 ➔ Bật Auto ➔ Đóng Khẩn",
+                "body_html": (
+                    "• <b>Bước 1:</b> Bấm <b style='color:#38bdf8;'>[🔌 Kết Nối MT5]</b> để liên kết tài khoản MetaTrader 5 đang mở.<br>"
+                    "• <b>Bước 2:</b> Bấm <b style='color:#4ade80;'>[▶️ BẬT AUTO TRADE]</b> để AI tự động săn lệnh & quản lý vốn lãi kép.<br>"
+                    "• <b>Bước 3:</b> Nút đỏ <b style='color:#f87171;'>[🛑 Đóng Khẩn]</b> giúp đóng sạch mọi lệnh trong 1 tích tắc khi cần.<br>"
+                    "💡 <i>Mẹo: Bấm nút <b style='color:#fde047;'>[✨ Hướng Dẫn AI]</b> trên thanh AI bất cứ lúc nào nếu bạn muốn xem lại hướng dẫn này!</i>"
+                ),
+                "target_getter": lambda: [self.btn_connect, self.btn_auto, self.btn_panic],
+            },
+        ]
+
+        self._onboarding_overlay = OnboardingTourOverlay(
+            main_window=self,
+            steps=tour_steps,
+            initial_tab_index=origin_tab,
+        )
+
     # -------------------------------------------------------------------------
     # CÁC HÀM TIỆN ÍCH & ĐỒNG BỘ ZERO-JUMP UI (KHÔNG NHẢY VIEW)
     # -------------------------------------------------------------------------
     def _sync_auto_trade_button_ui(self):
+        mat = self.auth_manager.get_feature_access_matrix()
+        if not mat.get("active_valid"):
+            lbl = "🔒 BẬT AUTO (Đăng Nhập)" if mat["state"] == "GUEST" else "⛔ ĐÃ HẾT HẠN (Gia Hạn)"
+            self.btn_auto.setText(lbl)
+            self.btn_auto.setStyleSheet("background-color: #475569; color: #fde047; border: 1px solid #f59e0b; padding: 5px 8px;")
+            return
         if self.auto_trading_enabled:
             self.btn_auto.setText("⏸️ AUTO ĐANG CHẠY (Dừng)")
             self.btn_auto.setStyleSheet("background-color: #d97706; padding: 5px 10px;")
         else:
-            self.btn_auto.setText("▶️ BẬT AUTO TRADE")
+            tag_trial = " (Demo 0.01L)" if mat["state"] == "TRIAL_7D" else ""
+            self.btn_auto.setText(f"▶️ BẬT AUTO TRADE{tag_trial}")
             self.btn_auto.setStyleSheet("background-color: #0d9488; padding: 5px 10px;")
 
     def _get_effective_min_score(self) -> int:
@@ -2191,13 +2419,56 @@ class MT5AutoTraderWindow(QMainWindow):
         change_desc: str = "",
         sig_snapshot: dict = None,
         auto_apply_best: bool = True,
+        user_initiated: bool = False,
     ):
-        if self._bt_worker is not None and self._bt_worker.isRunning():
-            # Đang có 1 luồng chạy -> Ghi đè yêu cầu mới nhất để chạy đúng 1 lần ngay khi luồng hiện tại xong
-            self._pending_bt_request = (mode, days, method_key, change_desc, sig_snapshot, auto_apply_best)
+        mat = self.auth_manager.get_feature_access_matrix()
+        if not mat["active_valid"]:
+            if hasattr(self, "lbl_bt_progress"):
+                self.lbl_bt_progress.setText(f"🔒 {mat['summary_vn']}")
+            if user_initiated:
+                self.tabs.setCurrentIndex(3)
+                QMessageBox.information(
+                    self,
+                    "Yêu Cầu Đăng Nhập / Gia Hạn Gói Bản Quyền",
+                    f"{mat['badge_text']}\n\n{mat['summary_vn']}",
+                )
             return
 
-        use_ai = self.chk_use_ai.isChecked() if hasattr(self, "chk_use_ai") else True
+        if mode in ("TOURNAMENT", "MULTI_HORIZON") and not mat["can_tournament_ai"]:
+            self.tabs.setCurrentIndex(3)
+            QMessageBox.information(
+                self,
+                "Tính Năng Độc Quyền Gói PRO VIP",
+                f"👑 Tính năng [{'Đua Top 7 Chiến Thuật Đa Khung Tự Động' if mode == 'TOURNAMENT' else 'Huấn Luyện Sâu AI 18D (10 Năm)'}] "
+                f"chỉ mở khóa khi gia hạn Gói PRO VIP!\n\n"
+                f"• Gói hiện tại của bạn: {mat['badge_text']}\n"
+                "• Bạn có thể dùng [⚡ Backtest] cơ bản ở gói hiện tại, hoặc gia hạn Gói PRO VIP trên Web để mở khóa 100%!",
+            )
+            return
+
+        eff_days = min(int(days), int(mat["max_backtest_days"] or 30))
+        eff_syms = list(self.config.symbols)
+        if not mat["allow_indices_crypto"]:
+            eff_syms = [
+                s for s in eff_syms
+                if get_instrument_spec(s).get("category") not in ("INDEX", "CRYPTO")
+            ]
+        max_s = int(mat["max_symbols"] or 2)
+        if len(eff_syms) > max_s:
+            eff_syms = eff_syms[:max_s]
+        if not eff_syms:
+            eff_syms = ["EURUSD", "XAUUSD"][:max_s]
+
+        eff_method = str(method_key)
+        if not mat["allow_ai_super_method"] and eff_method == "AI_SUPER_SYNTHESIS":
+            eff_method = "TREND_PULLBACK_EMA"
+
+        if self._bt_worker is not None and self._bt_worker.isRunning():
+            # Đang có 1 luồng chạy -> Ghi đè yêu cầu mới nhất để chạy đúng 1 lần ngay khi luồng hiện tại xong
+            self._pending_bt_request = (mode, eff_days, eff_method, change_desc, sig_snapshot, auto_apply_best)
+            return
+
+        use_ai = (self.chk_use_ai.isChecked() if hasattr(self, "chk_use_ai") else True) and bool(mat["allow_ai_super_method"] or mat["state"] in ("BASIC", "PRO"))
         self._last_bt_params = dict(sig_snapshot) if sig_snapshot else self._capture_bt_params()
         self._bt_auto_apply_best = auto_apply_best
         self._set_bt_buttons_enabled(False)
@@ -2206,8 +2477,8 @@ class MT5AutoTraderWindow(QMainWindow):
 
         if mode == "SINGLE":
             kwargs = {
-                "symbols": list(self.config.symbols),
-                "days": int(days),
+                "symbols": list(eff_syms),
+                "days": int(eff_days),
                 "initial_capital": float(self.config.initial_capital),
                 "risk_pct": float(self.config.risk_per_trade_pct),
                 "rr_ratio": float(self.config.rr_ratio),
@@ -2221,7 +2492,7 @@ class MT5AutoTraderWindow(QMainWindow):
                 "trailing_trigger_r": float(self.config.trailing_trigger_r),
                 "max_open_trades": int(self.config.max_open_trades),
                 "random_window": False,
-                "strategy_method": str(method_key),
+                "strategy_method": str(eff_method),
                 "save_ai_state": False,
                 "tf_mode": str(self.current_backtest_tf),
                 "compute_recommendation": True,
@@ -2258,10 +2529,10 @@ class MT5AutoTraderWindow(QMainWindow):
                 "use_trailing_stop": bool(self.config.use_trailing_stop),
                 "trailing_trigger_r": float(self.config.trailing_trigger_r),
                 "max_open_trades": int(self.config.max_open_trades),
-                "strategy_method": str(method_key),
+                "strategy_method": str(eff_method),
             }
 
-        self._bt_worker = BacktestWorker(mode=mode, kwargs=kwargs, days=days, method_key=method_key, change_desc=change_desc)
+        self._bt_worker = BacktestWorker(mode=mode, kwargs=kwargs, days=eff_days, method_key=eff_method, change_desc=change_desc)
         self._bt_worker.progress_signal.connect(self._on_bt_worker_progress)
         self._bt_worker.finished_signal.connect(self._on_bt_worker_finished)
         self._bt_worker.error_signal.connect(self._on_bt_worker_error)
@@ -2521,6 +2792,15 @@ class MT5AutoTraderWindow(QMainWindow):
         self._schedule_incremental_single_backtest()
 
     def on_click_run_selected_backtest(self):
+        mat = self.auth_manager.get_feature_access_matrix()
+        if not mat["active_valid"]:
+            self.tabs.setCurrentIndex(3)
+            QMessageBox.information(
+                self,
+                "Yêu Cầu Đăng Nhập / Gia Hạn Gói",
+                f"{mat['badge_text']}\n\n{mat['summary_vn']}",
+            )
+            return
         m_key = self.cb_bt_method.currentData() or self.config.strategy_method
         days = int(self.cb_bt_horizon.currentData() or self.current_backtest_days)
         tf_code = str(self.cb_bt_tf.currentData() or self.current_backtest_tf)
@@ -2530,7 +2810,13 @@ class MT5AutoTraderWindow(QMainWindow):
         self._apply_timeframe_sync(tf_code, save_cfg=True)
         if hasattr(self, "cb_live_method"):
             self._set_combo_by_data(self.cb_live_method, m_key)
-        self._schedule_incremental_single_backtest(force_run=True, custom_reason="Chạy lại kiểm định phương pháp đang chọn")
+        self._start_backtest_worker(
+            mode="SINGLE",
+            days=days,
+            method_key=m_key,
+            change_desc="Chạy lại kiểm định phương pháp đang chọn",
+            user_initiated=True,
+        )
 
     def save_ui_to_config(self):
         raw_syms = [normalize_canonical_symbol(s.strip()) for s in self.inp_symbols.text().split(",") if s.strip()]
@@ -2787,6 +3073,7 @@ class MT5AutoTraderWindow(QMainWindow):
             days=self.current_backtest_days,
             method_key=m_key,
             change_desc="Huấn luyện AI Đa Chu Kỳ 1 Tuần ➔ 10 Năm",
+            user_initiated=True,
         )
 
     # -------------------------------------------------------------------------
@@ -2802,6 +3089,7 @@ class MT5AutoTraderWindow(QMainWindow):
             method_key=self.config.strategy_method,
             change_desc=f"AI Tự Chọn Phương Pháp & Khung Nến Tối Ưu ({self._format_horizon_label(days)})",
             auto_apply_best=auto_apply_best,
+            user_initiated=True,
         )
 
     def _fill_ranking_row(self, r_idx: int, r: dict):
@@ -3252,6 +3540,15 @@ class MT5AutoTraderWindow(QMainWindow):
             self.btn_connect.setText("🔌 Kết Nối MT5")
 
     def fire_test_order_mt5(self):
+        mat = self.auth_manager.get_feature_access_matrix()
+        if not mat["active_valid"]:
+            self.tabs.setCurrentIndex(3)
+            QMessageBox.warning(
+                self,
+                "Tính Năng Đang Khóa Theo Gói Bản Quyền",
+                f"{mat['badge_text']}\n\n{mat['summary_vn']}",
+            )
+            return
         if not self.engine.connected:
             ok, _ = self.engine.connect()
             if not ok:
@@ -3265,11 +3562,13 @@ class MT5AutoTraderWindow(QMainWindow):
             QMessageBox.warning(self, "Thông báo từ Exness MT5", msg)
 
     def toggle_auto_trade(self):
-        if not self.engine.server_access_approved:
+        mat = self.auth_manager.get_feature_access_matrix()
+        if not mat["active_valid"] or not self.engine.server_access_approved:
+            self.tabs.setCurrentIndex(3)
             QMessageBox.warning(
                 self,
-                "Server Chưa Cấp Phép",
-                f"Chưa nhận được sự đồng ý từ Server License:\n{self.engine.server_deny_reason or 'Vui lòng đăng nhập lại!'}"
+                "Yêu Cầu Đăng Nhập / Gia Hạn Gói Bản Quyền",
+                f"{mat['badge_text']}\n\n{mat['summary_vn']}",
             )
             return
         if not self.engine.connected:
@@ -3281,6 +3580,22 @@ class MT5AutoTraderWindow(QMainWindow):
             self.lbl_conn_status.setText("🟢 ĐÃ KẾT NỐI EXNESS MT5")
             self.btn_connect.setText("🔌 Ngắt Kết Nối")
             self.scan_timer.start(max(2, self.config.scan_interval_sec) * 1000)
+
+        # Kiểm tra giới hạn Gói Dùng Thử 7 Ngày (Chỉ cho phép chạy MT5 Demo, khóa MT5 Real cho tới khi gia hạn BASIC / PRO!)
+        if not self.auto_trading_enabled and not mat["allow_auto_trade_real"]:
+            sum_chk = self._last_summary_cache or self.engine.get_account_summary()
+            if sum_chk:
+                srv_u = str(sum_chk.get("server", "") or "").upper()
+                is_demo_mt5 = (int(sum_chk.get("trade_mode", 2)) == 0) or any(k in srv_u for k in ("DEMO", "TRIAL", "PRACTICE"))
+                if not is_demo_mt5:
+                    self.tabs.setCurrentIndex(3)
+                    QMessageBox.warning(
+                        self,
+                        "Gói Dùng Thử 7 Ngày Chỉ Mở Cho MT5 Demo",
+                        "🎁 Gói Dùng Thử 7 Ngày (FREE) chỉ hỗ trợ Auto-Trade trên tài khoản MT5 Demo (Max 0.01 Lot).\n\n"
+                        "👉 Vui lòng chuyển sang tài khoản MT5 Demo, hoặc bấm [🌐 Gia Hạn Gói BASIC / PRO Trên Web] để mở khóa giao dịch tài khoản MT5 Real (Tiền Thật)!",
+                    )
+                    return
 
         self.auto_trading_enabled = not self.auto_trading_enabled
         self.config.auto_trade_enabled = self.auto_trading_enabled
@@ -4027,82 +4342,191 @@ class MT5AutoTraderWindow(QMainWindow):
         self.tbl_positions.horizontalScrollBar().setValue(h_scroll)
 
     def _apply_auth_entitlements_to_engine(self):
+        mat = self.auth_manager.get_feature_access_matrix()
         ent = self.auth_manager.get_entitlements()
-        self.engine.server_access_approved = bool(self.auth_manager.server_approved or not self.auth_manager.is_online_mode)
-        self.engine.entitlement_allow_real = bool(ent.get("allowRealAccount", True))
-        self.engine.entitlement_max_lot = ent.get("maxLotSize", None)
+        self.engine.server_access_approved = bool(mat["active_valid"])
+        self.engine.server_deny_reason = "" if mat["active_valid"] else mat["summary_vn"]
+        self.engine.entitlement_allow_real = bool(mat["allow_auto_trade_real"])
+        self.engine.entitlement_max_lot = mat["max_lot"] if mat["max_lot"] else ent.get("maxLotSize", None)
+
+    def _apply_subscription_tier_ui_locks(self):
+        """
+        Cập nhật giao diện Đóng / Mở từng nhóm tính năng theo đúng Gói Bản Quyền & Gia Hạn:
+        - GUEST (Chưa đăng nhập) / EXPIRED (Hết hạn): Khóa nút chạy Backtest, AI, Auto-Trade, Luật Quỹ.
+        - TRIAL_7D (7 Ngày Dùng Thử): Mở Backtest cơ bản (≤30N, 2 mã) & Auto-Trade Demo 0.01L; khóa AI 18D/Đua Top/Chỉ Số Mỹ/Prop Firm.
+        - BASIC (Đã gia hạn BASIC): Mở MT5 Real 0.5L, 3–5 mã FX/Vàng, Tin Đỏ, Backtest 1N; khóa Train Sâu AI 18D/Đua Top/Chỉ Số Mỹ/Prop Firm.
+        - PRO (Đã gia hạn PRO VIP): Mở khóa toàn bộ 100% tính năng không giới hạn!
+        """
+        self._apply_auth_entitlements_to_engine()
+        self._refresh_account_server_pill()
+        if hasattr(self, "account_plans_panel"):
+            self.account_plans_panel.refresh_panel_state()
+
+        mat = self.auth_manager.get_feature_access_matrix()
+        st = mat["state"]
+        valid = bool(mat["active_valid"])
+
+        # 1. Nút Auto-Trade trên Header
+        if not valid and self.auto_trading_enabled:
+            self.auto_trading_enabled = False
+            self.config.auto_trade_enabled = False
+            self.config.save()
+        if hasattr(self, "btn_auto"):
+            self._sync_auto_trade_button_ui()
+
+        # 2. Các nút Backtest & Huấn luyện AI trên Tab 1 + Thanh AI Global
+        if hasattr(self, "btn_run_single"):
+            if st == "GUEST":
+                self.btn_run_single.setText("🔒 Backtest (Đăng nhập nhận 7N Trial)")
+                self.btn_run_single.setStyleSheet("background-color: #475569; color: #fde047; border: 1px solid #a855f7; padding: 6px 10px; font-size: 12px; font-weight: bold;")
+            elif not valid:
+                self.btn_run_single.setText("⛔ Hết Hạn — Gia Hạn Để Backtest")
+                self.btn_run_single.setStyleSheet("background-color: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; padding: 6px 10px; font-size: 12px; font-weight: bold;")
+            elif st == "TRIAL_7D":
+                self.btn_run_single.setText("⚡ Backtest Dùng Thử (≤30N • 2 Mã)")
+                self.btn_run_single.setStyleSheet("background-color: #0284c7; color: #ffffff; padding: 6px 10px; font-size: 12px; font-weight: bold;")
+            elif st == "BASIC":
+                self.btn_run_single.setText("⚡ Backtest BASIC (≤1 Năm • 5 Mã)")
+                self.btn_run_single.setStyleSheet("background-color: #2563eb; color: #ffffff; padding: 6px 10px; font-size: 12px; font-weight: bold;")
+            else:
+                self.btn_run_single.setText("⚡ Backtest Nhanh")
+                self.btn_run_single.setStyleSheet("background-color: #2563eb; color: #ffffff; padding: 6px 10px; font-size: 12px; font-weight: bold;")
+
+        if hasattr(self, "btn_synthesize"):
+            if mat["can_tournament_ai"]:
+                self.btn_synthesize.setText("🤖 AI Tự Chọn Phương Pháp & Khung Nến Tối Ưu")
+                self.btn_synthesize.setStyleSheet("background-color: #059669; color: #ffffff; border: 2px solid #fde047; padding: 6px 8px; font-size: 12px; font-weight: bold;")
+            else:
+                self.btn_synthesize.setText("🔒 [Gói PRO VIP] AI Tự Chọn Phương Pháp & Khung Nến")
+                self.btn_synthesize.setStyleSheet("background-color: #1e293b; color: #94a3b8; border: 1px dashed #f59e0b; padding: 6px 8px; font-size: 12px; font-weight: bold;")
+
+        if hasattr(self, "btn_global_ai_autofind"):
+            if mat["can_tournament_ai"]:
+                self.btn_global_ai_autofind.setText("🤖 AI Tự Chọn Khung & PP")
+                self.btn_global_ai_autofind.setStyleSheet("background-color: #059669; color: #ffffff; border: 1px solid #fde047; border-radius: 5px; padding: 3px 9px; font-size: 11px; font-weight: bold;")
+            else:
+                self.btn_global_ai_autofind.setText("🔒 [PRO] AI Tự Chọn PP")
+                self.btn_global_ai_autofind.setStyleSheet("background-color: #1e293b; color: #94a3b8; border: 1px dashed #f59e0b; border-radius: 5px; padding: 3px 9px; font-size: 11px; font-weight: bold;")
+
+        if hasattr(self, "btn_multi_horizon"):
+            if mat["can_deep_train_18d"]:
+                self.btn_multi_horizon.setText("🧠 Huấn Luyện Sâu AI 18D (LightGBM + PyTorch)")
+                self.btn_multi_horizon.setStyleSheet("background-color: #6d28d9; color: #fde047; border: 1px solid #c084fc; padding: 6px 8px; font-size: 12px; font-weight: bold;")
+            else:
+                self.btn_multi_horizon.setText("🔒 [Gói PRO VIP] Huấn Luyện Sâu AI 18D (10 Năm)")
+                self.btn_multi_horizon.setStyleSheet("background-color: #1e293b; color: #94a3b8; border: 1px dashed #a855f7; padding: 6px 8px; font-size: 12px; font-weight: bold;")
+
+        # 3. Khóa / Mở Chỉ Số Mỹ & Crypto trên thanh chọn mã
+        if hasattr(self, "symbol_checkboxes"):
+            for s_code, chk in self.symbol_checkboxes.items():
+                cat = get_instrument_spec(s_code).get("category", "FOREX")
+                if cat in ("INDEX", "CRYPTO"):
+                    if mat["allow_indices_crypto"]:
+                        chk.setEnabled(True)
+                        chk.setText(s_code)
+                    else:
+                        chk.setEnabled(False)
+                        chk.setText(f"{s_code}🔒")
+
+        # 4. Khóa / Mở Lá chắn Tin Đỏ (Yêu cầu BASIC+) & Cấu hình Trade Quỹ Prop Firm (Yêu cầu PRO VIP)
+        if hasattr(self, "chk_news_filter"):
+            self.chk_news_filter.setEnabled(bool(mat["allow_news_shield"]))
+            if hasattr(self, "inp_news_mins"):
+                self.inp_news_mins.setEnabled(bool(mat["allow_news_shield"]))
+
+        if hasattr(self, "prop_box"):
+            allow_pf = bool(mat["allow_prop_firm"])
+            self.prop_box.setTitle(
+                "🏛️ TRADE QUỸ (PROP FIRM) & TỰ NHẬN DIỆN QUỸ / SÀN MT5"
+                if allow_pf
+                else "🔒 🏛️ TRADE QUỸ PROP FIRM (Tính năng độc quyền — Mở khóa khi gia hạn GÓI PRO VIP)"
+            )
+            for w_name in (
+                "cb_prop_profile",
+                "chk_is_prop_firm",
+                "inp_prop_base_cap",
+                "cb_prop_dd_type",
+                "inp_prop_firm_daily",
+                "inp_prop_firm_total",
+                "inp_prop_target",
+                "inp_prop_max_open_risk",
+                "inp_prop_consistency",
+                "inp_prop_min_hold",
+                "chk_prop_lock_target",
+                "chk_prop_no_weekend",
+            ):
+                w_obj = getattr(self, w_name, None)
+                if w_obj is not None:
+                    w_obj.setEnabled(allow_pf)
+
+    def _on_ping_schedule_seconds_updated(self, interval_sec: int):
+        eff_sec = max(30, int(interval_sec))
+        self.server_ping_timer.start(eff_sec * 1000)
+        lbl = "1 Giờ/lần" if eff_sec == 3600 else ("24 Giờ/lần" if eff_sec >= 86400 else f"{eff_sec} Giây/lần")
+        self.append_log(f"⏱️ Đã cập nhật chu kỳ tự động Ping kiểm tra hạn dùng với Web Server: {lbl}")
+        if self.auth_manager.authenticated:
+            self._trigger_server_ping()
+
+    def _on_in_app_auth_changed(self):
+        self._apply_subscription_tier_ui_locks()
+        mat = self.auth_manager.get_feature_access_matrix()
+        if self.auth_manager.authenticated:
+            self.append_log(f"🔐 Đồng bộ tài khoản thành công: {self.auth_manager.user.get('email', '')} ➔ {mat['badge_text']}")
+            if mat["active_valid"]:
+                self._schedule_incremental_single_backtest(force_run=True, custom_reason=f"Mở khóa theo gói {mat['state']}")
+        else:
+            self.append_log("🚪 Đã đăng xuất tài khoản — Đã chuyển giao diện về chế độ Khóa chờ đăng nhập.")
 
     def _refresh_account_server_pill(self):
         if not hasattr(self, "btn_account_server"):
             return
+        mat = self.auth_manager.get_feature_access_matrix()
+        st = mat["state"]
         u = self.auth_manager.user or {}
         sub = self.auth_manager.subscription or {}
-        tier = str(sub.get("tier", "PRO")).upper()
-        email = str(u.get("email", "Tài Khoản") or "Tài Khoản")
-        short_user = email.split("@")[0][:10]
-        if self.auth_manager.is_online_mode:
-            if self.auth_manager.server_approved and self.auth_manager.last_ping_ok:
-                dot = "🟢"
-                bg, bd = "#064e3b", "#34d399"
-            elif self.auth_manager.server_approved:
-                dot = "🟡"
-                bg, bd = "#78350f", "#fbbf24"
-            else:
-                dot = "⛔"
-                bg, bd = "#7f1d1d", "#f87171"
-            self.btn_account_server.setText(f"👤 {short_user} [{tier} • {dot}]")
+        tier = str(sub.get("tier", "FREE")).upper()
+        email = str(u.get("email", "") or "")
+        short_user = email.split("@")[0][:9] if email else "Khách"
+
+        if st == "GUEST":
+            bg, bd = "#4c1d95", "#a855f7"
+            self.btn_account_server.setText("🎁 Đăng Nhập (7N Trial)")
+        elif st == "EXPIRED":
+            bg, bd = "#7f1d1d", "#ef4444"
+            self.btn_account_server.setText(f"⛔ {short_user} [HẾT HẠN]")
+        elif st == "TRIAL_7D":
+            bg, bd = "#083344", "#06b6d4"
+            rem_d = max(0, self.auth_manager.get_remaining_seconds() // 86400)
+            self.btn_account_server.setText(f"🎁 {short_user} [Trial {rem_d}N]")
+        elif st == "BASIC":
+            bg, bd = "#0c4a6e", "#38bdf8"
+            self.btn_account_server.setText(f"⚡ {short_user} [BASIC 🟢]")
         else:
-            bg, bd = "#312e81", "#818cf8"
-            self.btn_account_server.setText(f"👤 {short_user} [{tier} • 🛡️]")
+            bg, bd = "#064e3b", "#34d399"
+            self.btn_account_server.setText(f"👑 {short_user} [{tier} 🟢]")
+
         self.btn_account_server.setStyleSheet(
-            f"background-color: {bg}; color: #fde047; border: 1px solid {bd}; "
+            f"background-color: {bg}; color: #fde047; border: 1.5px solid {bd}; "
             "border-radius: 6px; padding: 4px 7px; font-size: 11px; font-weight: bold;"
         )
         self.btn_account_server.setToolTip(
-            f"Tài khoản: {u.get('fullName', '')} ({email})\n"
-            f"Gói: {sub.get('planName', tier)} ({self.auth_manager.get_remaining_days_text()})\n"
-            f"Server: {self.auth_manager.server_url}\n"
-            f"Trạng thái Ping: {self.auth_manager.last_status_message}\n"
-            "👉 Bấm để xem License Key, cấu hình URL Server hoặc Đăng xuất!"
+            f"Trạng thái gói: {mat['badge_text']}\n"
+            f"Tài khoản: {u.get('fullName', 'Chưa đăng nhập')} ({email or 'N/A'})\n"
+            f"Hạn còn lại: {self.auth_manager.get_remaining_days_text()}\n"
+            f"Web Server: {self.auth_manager.server_url} (Chu kỳ Ping: {self.auth_manager.ping_schedule_mode})\n"
+            f"Phản hồi Ping: {self.auth_manager.last_status_message}\n"
+            "👉 Bấm để mở Tab Đăng nhập / 7 Ngày Dùng Thử / Gia Hạn Gói!"
         )
 
     def open_account_license_dialog(self):
-        dlg = AccountLicenseDialog(
-            auth_mgr=self.auth_manager,
-            on_force_ping_cb=self._trigger_server_ping,
-            on_logout_cb=self._handle_logout_and_relogin,
-            parent=self,
-        )
-        dlg.exec()
-        self._refresh_account_server_pill()
-
-    def _handle_logout_and_relogin(self, keep_server_url: str = None):
-        if self.auto_trading_enabled:
-            self.auto_trading_enabled = False
-            self.config.auto_trade_enabled = False
-            self.config.save()
-            self._sync_auto_trade_button_ui()
-        self.auth_manager.logout()
-        if keep_server_url:
-            self.auth_manager.server_url = self.auth_manager.normalize_server_url(keep_server_url)
-            self.auth_manager.save_state_to_disk()
-        self.engine.server_access_approved = False
-        self._refresh_account_server_pill()
-
-        login_dlg = LoginGateDialog(self.auth_manager, parent=self)
-        if login_dlg.exec() == QDialog.Accepted:
-            self._apply_auth_entitlements_to_engine()
-            self._refresh_account_server_pill()
-            self._trigger_server_ping()
-            self.append_log(f"🔐 Đã đăng nhập tài khoản: {self.auth_manager.user.get('email', '')} ({self.auth_manager.server_url})")
-        else:
-            self.close()
+        self.tabs.setCurrentIndex(3)
 
     def _trigger_server_ping(self, manual_notify: bool = False):
         if self._ping_worker is not None and self._ping_worker.isRunning():
             return
+        if not self.auth_manager.authenticated and not manual_notify:
+            return
         self._manual_ping_notify = bool(manual_notify)
-        # Dùng bản chụp Summary & Positions đã lưu đệm từ LiveScanWorker để KHÔNG bao giờ chặn luồng UI hoặc tranh chấp IPC MT5!
         mt5_sum = dict(self._last_summary_cache) if (self.engine.connected and self._last_summary_cache) else None
         pos_list = list(self._last_positions_cache) if self.engine.connected else None
         self._ping_worker = ServerPingWorker(
@@ -4116,47 +4540,40 @@ class MT5AutoTraderWindow(QMainWindow):
     def _on_server_ping_finished(self, res: dict):
         if not isinstance(res, dict):
             return
+        was_approved = bool(self.engine.server_access_approved)
         approved = bool(res.get("approved", False))
         msg = str(res.get("message", ""))
-        self.engine.server_access_approved = approved
-        self.engine.server_deny_reason = "" if approved else msg
-        self._apply_auth_entitlements_to_engine()
-        self.engine.server_access_approved = approved
-        self._refresh_account_server_pill()
+        self._apply_subscription_tier_ui_locks()
 
         if approved:
+            if not was_approved:
+                self.append_log(f"🎉 [MỞ KHÓA TỪ WEB SERVER] Đã xác nhận gia hạn / kích hoạt thành công: {msg}")
+                self._schedule_incremental_single_backtest(force_run=True, custom_reason="Mở khóa gói mới từ Web Server")
             if self._manual_ping_notify:
                 self._manual_ping_notify = False
                 QMessageBox.information(
                     self,
-                    "Đồng Bộ Server Thành Công",
-                    f"✅ Ping xác thực Server thành công!\n\n• Máy chủ: {self.auth_manager.server_url}\n• Trạng thái: {msg}",
+                    "Web Server Xác Nhận Hợp Lệ",
+                    f"✅ Đồng bộ & kiểm tra thời hạn với Web Server thành công!\n\n"
+                    f"• Máy chủ: {self.auth_manager.server_url}\n"
+                    f"• Thời hạn còn lại: {self.auth_manager.get_remaining_days_text()}\n"
+                    f"• Chi tiết: {msg}",
                 )
             return
 
-        # SERVER TỪ CHỐI -> NGẮT AUTO TRADE NGAY LẬP TỨC & KHÓA CỔNG ĐĂNG NHẬP!
+        # WEB SERVER PHẢN HỒI HẾT HẠN HOẶC CHƯA ĐĂNG NHẬP -> KHÓA TÍNH NĂNG TRONG UI (KHÔNG TREO / TẮT APP!)
+        notify_now = self._manual_ping_notify
         self._manual_ping_notify = False
-        if self.auto_trading_enabled:
-            self.auto_trading_enabled = False
-            self.config.auto_trade_enabled = False
-            self.config.save()
-            self._sync_auto_trade_button_ui()
-        self.append_log(f"⛔ [SERVER TỪ CHỐI CẤP PHÉP] Đã tạm khóa Auto-Trade: {msg}")
-
-        if self._auth_lock_dialog_open:
-            return
-        self._auth_lock_dialog_open = True
-        try:
-            lock_dlg = LoginGateDialog(self.auth_manager, parent=self, lock_reason=msg)
-            if lock_dlg.exec() == QDialog.Accepted:
-                self._apply_auth_entitlements_to_engine()
-                self._refresh_account_server_pill()
-                self._trigger_server_ping()
-                self.append_log("✅ Đã xác thực lại với Server thành công — Khôi phục quyền sử dụng!")
-            else:
-                self.close()
-        finally:
-            self._auth_lock_dialog_open = False
+        if not res.get("unauthenticated"):
+            self.append_log(f"⛔ [WEB SERVER KIỂM TRA HẠN DÙNG] Chưa cho phép dùng tiếp: {msg}")
+            self.tabs.setCurrentIndex(3)
+        if notify_now:
+            QMessageBox.warning(
+                self,
+                "Cần Gia Hạn Gói Bản Quyền Trên Web",
+                f"⛔ Web Server phản hồi:\n{msg}\n\n"
+                "👉 Vui lòng bấm [🌐 Mở Trang Web Gia Hạn] ngay tại Tab 4 để gia hạn gói BASIC hoặc PRO, sau đó bấm [🔄 Ping Web Kiểm Tra] để mở khóa ngay!",
+            )
 
     def closeEvent(self, event):
         for timer_attr in ("scan_timer", "heartbeat_timer", "_bt_debounce_timer", "server_ping_timer"):

@@ -18,6 +18,7 @@ CORE_PY_MODULES = [
     "config.py",
     "auth_license.py",
     "login_dialog.py",
+    "onboarding_tour.py",
     "indicators.py",
     "ai_learner.py",
     "news_filter.py",
@@ -166,6 +167,30 @@ def main():
     icon_path = os.path.join(ROOT_DIR, "apex_vip_icon.ico")
     if not os.path.exists(icon_path):
         icon_path = os.path.join(ROOT_DIR, "app_icon.ico")
+    manifest_path = os.path.join(BUILDER_DIR, "app.manifest")
+
+    def maybe_codesign_binary(exe_target: str):
+        pfx_path = os.environ.get("CODESIGN_PFX_PATH", "").strip()
+        pfx_pass = os.environ.get("CODESIGN_PFX_PASSWORD", "").strip()
+        signtool = os.environ.get("SIGNTOOL_EXE", "signtool.exe").strip()
+        if not pfx_path or not os.path.exists(pfx_path):
+            return
+        cmd = [
+            signtool,
+            "sign",
+            "/fd",
+            "SHA256",
+            "/td",
+            "SHA256",
+            "/tr",
+            "http://timestamp.digicert.com",
+            "/f",
+            pfx_path,
+        ]
+        if pfx_pass:
+            cmd.extend(["/p", pfx_pass])
+        cmd.append(exe_target)
+        run_checked(cmd)
 
     print("=== [1/4] BIÊN DỊCH LAUNCHER (ApexSniperVIP.exe) & UNINSTALLER ===", flush=True)
     launcher_cs = os.path.join(BUILDER_DIR, "Launcher.cs")
@@ -179,11 +204,13 @@ def main():
             "/optimize+",
             "/platform:x64",
             f"/win32icon:{icon_path}",
+            f"/win32manifest:{manifest_path}",
             f"/out:{launcher_exe}",
             "/r:System.Windows.Forms.dll",
             launcher_cs,
         ]
     )
+    maybe_codesign_binary(launcher_exe)
 
     uninst_cs = os.path.join(BUILDER_DIR, "Uninstaller.cs")
     uninst_exe = os.path.join(STAGE_DIR, "Uninstall_Apex_Sniper_VIP.exe")
@@ -196,12 +223,14 @@ def main():
             "/optimize+",
             "/platform:x64",
             f"/win32icon:{icon_path}",
+            f"/win32manifest:{manifest_path}",
             f"/out:{uninst_exe}",
             "/r:System.Windows.Forms.dll",
             "/r:System.Drawing.dll",
             uninst_cs,
         ]
     )
+    maybe_codesign_binary(uninst_exe)
 
     print("=== [2/4] GOM MÃ NGUỒN CỐT LÕI + TRỌNG SỐ AI 18D SIÊU GỌN (BỎ CACHE TẢI ONLINE) ===", flush=True)
     for py_name in CORE_PY_MODULES:
@@ -222,29 +251,7 @@ def main():
     )
     bundle_minimal_vc_redist(STAGE_DIR)
 
-    print("=== [3/4] BIÊN DỊCH TRÌNH CÀI ĐẶT ONLINE (SetupWizard.cs) ===", flush=True)
-    stub_exe = os.path.join(BUILD_WORK, "SetupStub.exe")
-    setup_cs = os.path.join(BUILDER_DIR, "SetupWizard.cs")
-    run_checked(
-        [
-            CSC_EXE,
-            "/nologo",
-            "/codepage:65001",
-            "/target:winexe",
-            "/optimize+",
-            "/platform:x64",
-            f"/win32icon:{icon_path}",
-            f"/out:{stub_exe}",
-            "/r:System.dll",
-            "/r:System.Windows.Forms.dll",
-            "/r:System.Drawing.dll",
-            "/r:System.IO.Compression.dll",
-            "/r:System.IO.Compression.FileSystem.dll",
-            setup_cs,
-        ]
-    )
-
-    print("=== [4/4] NÉN TỐI ĐA (LEVEL 9) & XUẤT BỘ CÀI SIÊU NHẸ Setup_Apex_Sniper_VIP.exe ===", flush=True)
+    print("=== [3/4] NÉN TỐI ĐA (LEVEL 9) GÓI PAYLOAD CỐT LÕI ===", flush=True)
     payload_zip = os.path.join(BUILD_WORK, "payload_online.zip")
     if os.path.exists(payload_zip):
         os.remove(payload_zip)
@@ -260,24 +267,36 @@ def main():
                 zf.write(full_p, arcname=rel_p)
                 file_count += 1
 
+    print("=== [4/4] BIÊN DỊCH BỘ CÀI CHUẨN PE SẠCH (.NET EMBEDDED RESOURCE + ASINVOKER MANIFEST) ===", flush=True)
     final_setup_exe = os.path.join(OUTPUT_DIR, "Setup_Apex_Sniper_VIP.exe")
-    with open(stub_exe, "rb") as f_stub:
-        stub_bytes = f_stub.read()
-    zip_offset = len(stub_bytes)
-
-    with open(final_setup_exe, "wb") as f_out:
-        f_out.write(stub_bytes)
-        with open(payload_zip, "rb") as f_zip:
-            shutil.copyfileobj(f_zip, f_out, length=256 * 1024)
-        footer = struct.pack("<Q8s", zip_offset, b"APEXVIP1")
-        f_out.write(footer)
+    setup_cs = os.path.join(BUILDER_DIR, "SetupWizard.cs")
+    run_checked(
+        [
+            CSC_EXE,
+            "/nologo",
+            "/codepage:65001",
+            "/target:winexe",
+            "/optimize+",
+            "/platform:x64",
+            f"/win32icon:{icon_path}",
+            f"/win32manifest:{manifest_path}",
+            f"/resource:{payload_zip},ApexPayload.zip",
+            f"/out:{final_setup_exe}",
+            "/r:System.dll",
+            "/r:System.Windows.Forms.dll",
+            "/r:System.Drawing.dll",
+            "/r:System.IO.Compression.dll",
+            "/r:System.IO.Compression.FileSystem.dll",
+            setup_cs,
+        ]
+    )
+    maybe_codesign_binary(final_setup_exe)
 
     # Dọn thư mục tạm sau khi đóng gói
     shutil.rmtree(STAGE_DIR, ignore_errors=True)
-    for tmp_f in (stub_exe, payload_zip):
+    if os.path.exists(payload_zip):
         try:
-            if os.path.exists(tmp_f):
-                os.remove(tmp_f)
+            os.remove(payload_zip)
         except OSError:
             pass
 

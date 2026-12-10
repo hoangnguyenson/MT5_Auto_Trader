@@ -154,7 +154,6 @@ def main():
             pass
 
         from auth_license import AuthAndServerSyncManager
-        from login_dialog import LoginGateDialog
         from gui_app import MT5AutoTraderWindow
 
         app = QApplication(sys.argv)
@@ -166,15 +165,11 @@ def main():
         if os.path.exists(ico_path):
             app.setWindowIcon(QIcon(ico_path))
 
-        # Cổng Đăng Nhập & Đồng Bộ Bản Quyền Server (Bắt buộc nhận sự đồng ý mới mở App)
+        # Mở thẳng vào giao diện chính của Tool (KHÔNG chặn popup lúc khởi động):
+        # Người dùng đăng nhập / nhận 7 ngày dùng thử / gia hạn gói trực tiếp ở Tab Tài Khoản bên trong Tool,
+        # các tính năng bên trong tự động đóng/mở theo gói bản quyền được Web Server xác nhận!
         auth_mgr = AuthAndServerSyncManager()
-        ok_resume, _ = auth_mgr.try_auto_resume_session()
-        if not ok_resume:
-            login_dlg = LoginGateDialog(auth_mgr)
-            if os.path.exists(ico_path):
-                login_dlg.setWindowIcon(QIcon(ico_path))
-            if login_dlg.exec() != QDialog.Accepted:
-                sys.exit(0)
+        auth_mgr.prepare_saved_session_on_boot()
 
         window = MT5AutoTraderWindow(auth_manager=auth_mgr)
         if os.path.exists(ico_path):

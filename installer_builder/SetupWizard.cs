@@ -13,12 +13,12 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("APEX SNIPER VIP — Online Setup Wizard")]
-[assembly: AssemblyDescription("Bộ cài đặt siêu nhẹ APEX SNIPER VIP (Tự động tải Python 3.11 + AI Quant 18D + Prop Firm Shield trực tuyến)")]
-[assembly: AssemblyCompany("APEX SNIPER QUANT")]
-[assembly: AssemblyProduct("APEX SNIPER VIP v2.6")]
-[assembly: AssemblyVersion("2.6.0.0")]
-[assembly: AssemblyFileVersion("2.6.0.0")]
+[assembly: AssemblyTitle("APEX SNIPER VIP — Desktop Client")]
+[assembly: AssemblyDescription("APEX SNIPER VIP — AI Quant 18D & Prop Firm Auto-Trader for MetaTrader 5")]
+[assembly: AssemblyCompany("AURA FX QUANT")]
+[assembly: AssemblyProduct("APEX SNIPER VIP v2.8")]
+[assembly: AssemblyVersion("2.8.0.0")]
+[assembly: AssemblyFileVersion("2.8.0.0")]
 
 namespace ApexSniperSetup
 {
@@ -102,10 +102,42 @@ namespace ApexSniperSetup
             }
         }
 
+        public const string EMBEDDED_RESOURCE_NAME = "ApexPayload.zip";
+
+        public static bool HasEmbeddedResourcePayload()
+        {
+            try
+            {
+                using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream(EMBEDDED_RESOURCE_NAME))
+                {
+                    return s != null && s.Length > 32;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static Stream OpenPayloadStream(string exePath, long zipOffset, long zipLength)
+        {
+            Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream(EMBEDDED_RESOURCE_NAME);
+            if (resStream != null)
+            {
+                return resStream;
+            }
+            FileStream fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return new SliceStream(fs, zipOffset, zipLength);
+        }
+
         public static bool TryLocatePayload(string exePath, out long zipOffset, out long zipLength)
         {
             zipOffset = 0;
             zipLength = 0;
+            if (HasEmbeddedResourcePayload())
+            {
+                return true;
+            }
             FileInfo fi = new FileInfo(exePath);
             if (!fi.Exists || fi.Length < 32) return false;
 
@@ -487,9 +519,8 @@ namespace ApexSniperSetup
             if (progressCallback != null)
                 progressCallback(3, "📦 [1/4] Đang giải nén mã nguồn cốt lõi & Bộ não AI 18D đã huấn luyện...");
 
-            using (FileStream fs = new FileStream(setupExePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (SliceStream slice = new SliceStream(fs, zipOffset, zipLength))
-            using (ZipArchive archive = new ZipArchive(slice, ZipArchiveMode.Read))
+            using (Stream payloadStream = OpenPayloadStream(setupExePath, zipOffset, zipLength))
+            using (ZipArchive archive = new ZipArchive(payloadStream, ZipArchiveMode.Read))
             {
                 int totalEntries = Math.Max(1, archive.Entries.Count);
                 int idx = 0;
