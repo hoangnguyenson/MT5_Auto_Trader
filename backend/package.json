@@ -1,0 +1,44 @@
+{
+  "name": "@apex-sniper/saas-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Production Multi-Tenant MT5 Automated Trading SaaS Backend (PostgreSQL 16 + Express + Drizzle + Argon2id + Ed25519)",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node --experimental-strip-types src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "db:pg:ensure": "node --experimental-strip-types scripts/ensure_local_pg16.ts",
+    "db:migrate": "node --experimental-strip-types src/db/cli.ts migrate",
+    "db:seed": "node --experimental-strip-types src/db/cli.ts seed",
+    "db:init": "node --experimental-strip-types src/db/cli.ts init",
+    "db:verify": "node --experimental-strip-types src/db/cli.ts verify",
+    "db:railway:bootstrap": "node --experimental-strip-types src/db/cli.ts bootstrap",
+    "db:backup-drill": "node --experimental-strip-types scripts/backup_restore_verify.ts",
+    "test": "vitest run",
+    "test:db": "vitest run tests/db_foundation.test.ts"
+  },
+  "dependencies": {
+    "@node-rs/argon2": "^2.0.2",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "drizzle-orm": "^0.39.3",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "pg": "^8.13.3",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "^1.4.8",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.13.5",
+    "@types/pg": "^8.11.11",
+    "@types/supertest": "^6.0.2",
+    "drizzle-kit": "^0.30.4",
+    "supertest": "^7.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}

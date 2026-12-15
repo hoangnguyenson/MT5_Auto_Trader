@@ -1,0 +1,129 @@
+name: Production SaaS CI — PostgreSQL 16 RLS, Backend & Mocked-MT5 Agent
+
+on:
+  push:
+    branches: [main, staging]
+  pull_request:
+    branches: [main, staging]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-postgres16-validation:
+    name: Backend TypeScript + PostgreSQL 16 Integration & Security Suites
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16.6-bookworm
+        env:
+          POSTGRES_DB: apex_sniper_saas_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_pg16_superuser_pw
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d apex_sniper_saas_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Bootstrap 5-role PostgreSQL 16 least-privilege baseline & pgcrypto
+        env:
+          PGPASSWORD: ci_pg16_superuser_pw
+        run: |
+          psql -h 127.0.0.1 -p 55432 -U postgres -d apex_sniper_saas_test -c "
+            DO \$\$
+            BEGIN
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_migrator') THEN
+                CREATE ROLE app_migrator LOGIN PASSWORD 'ci_app_migrator_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+              END IF;
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_rw') THEN
+                CREATE ROLE app_rw NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+              END IF;
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_login') THEN
+                CREATE ROLE app_login LOGIN PASSWORD 'ci_app_login_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+              END IF;
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_audit_definer') THEN
+                CREATE ROLE app_audit_definer NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT BYPASSRLS;
+              END IF;
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_lookup_definer') THEN
+                CREATE ROLE app_lookup_definer NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT BYPASSRLS;
+              END IF;
+            END
+            \$\$;
+            GRANT app_rw TO app_login;
+            GRANT app_audit_definer TO app_migrator;
+            GRANT app_lookup_definer TO app_migrator;
+            CREATE EXTENSION IF NOT EXISTS pgcrypto;
+            ALTER DATABASE apex_sniper_saas_test OWNER TO app_migrator;
+            ALTER SCHEMA public OWNER TO app_migrator;
+            REVOKE ALL ON SCHEMA public FROM PUBLIC;
+            GRANT ALL ON SCHEMA public TO app_migrator;
+            GRANT USAGE ON SCHEMA public TO app_rw;
+          "
+
+      - name: Install Backend Dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Run Strict TypeScript Check
+        working-directory: backend
+        run: npm run typecheck
+
+      - name: Execute PostgreSQL 16 Foundation, Auth/RBAC, Billing, Agent, Admin, Security & Reliability Suites
+        working-directory: backend
+        env:
+          NODE_ENV: test
+          SKIP_LOCAL_PG16_AUTOSTART: '1'
+          MIGRATION_DATABASE_URL: postgresql://app_migrator:ci_app_migrator_pw@127.0.0.1:55432/apex_sniper_saas_test
+          DATABASE_URL: postgresql://app_login:ci_app_login_pw@127.0.0.1:55432/apex_sniper_saas_test
+          TEST_MIGRATION_DATABASE_URL: postgresql://app_migrator:ci_app_migrator_pw@127.0.0.1:55432/apex_sniper_saas_test
+          TEST_DATABASE_URL: postgresql://app_login:ci_app_login_pw@127.0.0.1:55432/apex_sniper_saas_test
+          SANDBOX_SIM_WEBHOOK_SECRET: sbsec_ci_test_sandbox_secret_2026
+          STRIPE_WEBHOOK_SECRET: whsec_ci_test_stripe_secret_2026
+          PAYPAL_CLIENT_SECRET: ppsec_ci_test_paypal_secret_2026
+          MOMO_SECRET_KEY: momosec_ci_test_secret_2026
+          VNPAY_HASH_SECRET: vnpsec_ci_test_secret_2026
+          SEPAY_WEBHOOK_SECRET: sepaysec_ci_test_secret_2026
+          TOTP_AES256_KEY_HEX: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        run: npm test
+
+      - name: Execute PostgreSQL 16 Backup & Restore Integrity Drill
+        working-directory: backend
+        env:
+          NODE_ENV: test
+          SKIP_LOCAL_PG16_AUTOSTART: '1'
+          PGPASSWORD: ci_pg16_superuser_pw
+          MIGRATION_DATABASE_URL: postgresql://app_migrator:ci_app_migrator_pw@127.0.0.1:55432/apex_sniper_saas_test
+          DATABASE_URL: postgresql://app_login:ci_app_login_pw@127.0.0.1:55432/apex_sniper_saas_test
+        run: npm run db:backup-drill
+
+  python-agent-safety-wrapper:
+    name: Python 3.11 Customer-Side Agent Safety Wrapper (Windows DPAPI + 100% Mocked MT5)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Cryptography & Preserved Indicator Numerical Dependencies
+        run: pip install cryptography numpy pandas
+
+      - name: Execute Mocked-MT5 Agent Safety Unit Tests (Zero Real Trades)
+        run: python -m unittest discover -s tests -p "test_agent_safety.py" -v

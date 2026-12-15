@@ -21,3 +21,17 @@ market_cache.pkl
 market_cache.pkl.tmp
 news_calendar_cache.json
 ai_training_buffer.npz
+
+# SaaS Backend Tooling, Local PostgreSQL 16 Data & Secrets
+.tools/
+.pgdata-pg16/
+.pgdata-local/
+node_modules/
+backend/node_modules/
+backend/dist/
+agent_state.db*
+*.dpapi
+.env
+.env.*
+!.env.example
+!backend/.env.example

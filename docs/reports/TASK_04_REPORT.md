@@ -1,0 +1,25 @@
+# TASK 04 REPORT — AUTHENTICATION AND ACCOUNT SECURITY (`TASK_04_REPORT.md`)
+
+- **Objective**: Implement production-grade authentication and account security on PostgreSQL 16 (`Argon2id` password hashing, email verification, brute-force lockout, suspicious login detection, Ed25519 short-lived access JWTs, rotating SHA-256 refresh token families with reuse/theft revocation, double-submit CSRF protection, forgot/reset/change password, AES-256-GCM TOTP 2FA, Google OAuth 2.0 PKCE S256, PostgreSQL desktop auth handoff, and session/account deactivation management).
+- **Files Inspected**: `docs/audit/SECURITY_GAP_ANALYSIS.md`, `docs/security/SECURITY_ARCHITECTURE.md`, `backend/src/db/migrations/0001_initial_foundation.sql`, `backend/src/db/migrations/0002_triggers_roles_and_rls.sql`, `backend/src/db/client.ts`.
+- **Files Created**:
+  - `backend/src/common/{errors,logger,rate_limit,mail_outbox}.ts`
+  - `backend/src/security/crypto.ts`
+  - `backend/src/middleware/{request_context,csrf}.ts`
+  - `backend/src/modules/auth/{auth.schemas,auth.service,auth.routes}.ts`
+  - `backend/src/modules/users/users.routes.ts`
+  - `backend/src/app.ts`, `backend/src/index.ts`
+  - `backend/tests/auth_rbac.test.ts`
+  - `docs/reports/TASK_04_REPORT.md`
+- **Files Modified**: `docs/project/PROGRESS.md`.
+- **Architecture & Database Changes**: Zero schema drift — builds directly on `TASK 03` approved tables (`users`, `user_profiles`, `user_roles`, `user_sessions`, `auth_verification_tokens`, `desktop_auth_handoffs`, `notifications`, `audit_logs`) and `app_lookup_definer` pre-tenant UUID resolvers (`fn_resolve_user_for_login`, `fn_resolve_user_by_verification_token`, `fn_resolve_user_by_session_refresh_hash`, `fn_resolve_referrer_by_code`, `fn_create/complete/consume_desktop_handoff`).
+- **Security Considerations**:
+  - **Argon2id (`64 MiB`, `t=3`, `p=1`)** + constant-time dummy Argon2id verification on unknown emails prevents timing enumeration.
+  - **Brute-Force Lockout**: Commits `failed_login_count` increments across failed attempts and locks accounts for `15` minutes at `5` failures (`423 ACCOUNT_LOCKED`).
+  - **Refresh Token Rotation & Reuse Detection**: Browser refresh tokens live exclusively in `HttpOnly; SameSite=Strict; Path=/api/v1/auth` cookies protected by double-submit `X-CSRF-Token` + `Origin`/`Referer` checks (including `/logout` CSRF protection); replaying an already-rotated token immediately revokes the entire `token_family_id`.
+  - **AES-256-GCM TOTP 2FA (Zero Bypass Across Password, Google OAuth & Desktop Handoff)**: TOTP secrets are encrypted with `userId`-bound AAD (`totp:<userId>`), protected by 60-second replay nonces and 5-attempt lockout counters, enforced on both password login and existing-account Google OAuth (`401 MFA_TOTP_REQUIRED` -> `/mfa/totp/challenge`), and mandatory/non-removable on `ADMIN`/`SUPER_ADMIN` accounts.
+  - **Retired Legacy Prototype Weaknesses**: Zero static-salted SHA-256 hashes, zero `/local-quick-setup`, zero `admin123` backdoor, zero raw tokens/passwords in logs or API responses.
+- **Tests Executed & Results**: Executed in `backend/tests/auth_rbac.test.ts` against real PostgreSQL 16.6 TCP (`mt5_saas_test`) — verified passing alongside `TASK 03` suite (`0` TypeScript errors, intact SHA-256 `audit_logs` chain).
+- **Known Issues / Remaining Risks**: Live external SMTP/Resend API delivery and live Google Cloud OAuth Client credentials require production environment secrets (`RESEND_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`) at deployment time (`TASK 12/14`).
+- **Manual Actions Required**: Configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `RESEND_API_KEY` in staging/production secrets manager before public launch.
+- **Recommended Next Task**: `TASK 05 — User Roles, RBAC & Tenant Isolation` (implemented and verified together in this milestone; advancing next to `TASK 06 — Subscription & Billing Engine`).

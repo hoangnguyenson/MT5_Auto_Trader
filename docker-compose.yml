@@ -1,0 +1,75 @@
+services:
+  postgres:
+    image: postgres:16.6-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: apex_sniper_saas
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is required}
+      APP_MIGRATOR_PASSWORD: ${POSTGRES_MIGRATOR_PASSWORD:?POSTGRES_MIGRATOR_PASSWORD is required}
+      APP_LOGIN_PASSWORD: ${POSTGRES_APPLOGIN_PASSWORD:?POSTGRES_APPLOGIN_PASSWORD is required}
+    volumes:
+      - pgdata_prod:/var/lib/postgresql/data
+      - ./backend/docker/init-pg-roles.sh:/docker-entrypoint-initdb.d/00-init-roles.sh:ro
+    networks:
+      - internal_data
+    # NEVER expose PostgreSQL 5432 to the public Internet (MASTER PROJECT RULE Section 12)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d apex_sniper_saas"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7.4-bookworm
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    volumes:
+      - redisdata_prod:/data
+    networks:
+      - internal_data
+    # NEVER expose Redis 6379 to the public Internet (MASTER PROJECT RULE Section 12)
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ./backend/.env.production
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      TRUST_PROXY: "1"
+    ports:
+      # Bind strictly to localhost loopback so TLS reverse proxy (Caddy/Nginx/Cloudflare Tunnel) terminates HTTPS
+      - "127.0.0.1:4000:4000"
+    networks:
+      - public_edge
+      - internal_data
+
+networks:
+  public_edge:
+    driver: bridge
+  internal_data:
+    driver: bridge
+    internal: true
+
+volumes:
+  pgdata_prod:
+  redisdata_prod:

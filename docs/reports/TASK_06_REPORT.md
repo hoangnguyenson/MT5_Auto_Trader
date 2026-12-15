@@ -1,0 +1,22 @@
+# TASK 06 REPORT — SUBSCRIPTION, ENTITLEMENT & 15% AFFILIATE ENGINE (`TASK_06_REPORT.md` — Rev 2)
+
+- **Objective**: Implement the dual-currency (`VND`/`USD` `BIGINT` minor units) Plan Catalog API, 8-state Subscription Engine (`TRIAL`, `RECURRING`, `FIXED_DURATION`, including `SUPERSEDED` upgrade continuity with unused value carry-over), versioned 17-feature Entitlement Snapshot compiler (`config.py` 7 strategies), persistent tenant `licenses` synchronization, lazy + scheduled expiration/grace enforcement, and 15% non-withdrawable Affiliate Time-Extension engine with two-stage refund clawback.
+- **Files Inspected**: `docs/architecture/BILLING_ARCHITECTURE.md`, `docs/architecture/SUBSCRIPTION_STATE_MACHINE.md`, `docs/architecture/ENTITLEMENT_ARCHITECTURE.md`, `config.py`, `backend/src/db/seed.ts`.
+- **Files Created**:
+  - `backend/src/modules/entitlements/entitlement.service.ts`
+  - `backend/src/modules/affiliate/affiliate.service.ts`
+  - `backend/src/modules/billing/{billing.service,billing.routes}.ts`
+  - `backend/tests/billing_payments.test.ts`
+  - `docs/reports/TASK_06_REPORT.md`
+- **Files Modified**: `backend/src/app.ts`, `backend/src/middleware/csrf.ts`, `backend/.env.example`, `docs/project/PROGRESS.md`.
+- **Architecture & Database Changes**: Operates strictly on approved `TASK 03` tables (`plans`, `plan_prices`, `subscriptions`, `subscription_events`, `entitlement_features`, `entitlements`, `subscription_entitlement_snapshots`, `licenses`, `license_events`, `license_activations`, `device_sessions`, `device_events`, `mt5_accounts`, `affiliate_credit_events`) under PostgreSQL 16 `FORCE ROW LEVEL SECURITY`.
+- **Rev 2 Security Remediations Verified**:
+  - **`[HIGH-T06-01]`**: Admin refund idempotency (`payment_refunds.idempotency_key`) is checked prior to transaction status/balance checks (`200 idempotentReplay: true`; `409 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH` on cross-tx reuse); post-admin-refund `charge.refunded` webhooks deduplicate cleanly via `provider_refund_id` and remaining refundable balance (`IGNORED_DUPLICATE`); `clawbackOnRefundInsidePrivilegedTx` locks `payment_transactions` & `user_profiles` `FOR UPDATE` (preserving strict `SELECT, INSERT` append-only privileges on `affiliate_credit_events`) and enforces a `100%` cumulative clawback cap against `originalEarnedBase`.
+  - **`[HIGH-T06-02]`**: Temporary subscription expiration transitions `licenses.status = 'EXPIRED'` (revoking `can_execute_new_trades`) while preserving `license_activations` device bindings for seamless renewal (Rule 6); active plan downgrades (`PRO -> BASIC`) prune excess `license_activations` (`ACTIVE -> DEACTIVATED`), revoke excess `device_sessions`, log `device_events`, and transition excess `mt5_accounts` (`ACTIVE -> SUSPENDED_QUOTA`); account suspension or full refund revocation immediately revokes active `device_sessions`.
+  - **`[MED-T06-01]`**: Added lazy wall-clock expiry enforcement (`enforceWallClockSubscriptionExpiryInsideTx`) on `GET /api/v1/subscriptions/me` so overdue `ACTIVE` or `PAST_DUE` subscriptions transition immediately to `EXPIRED` (`can_execute_new_trades = false`) even before background sweeper runs.
+  - **`[MED-T06-02]`**: `createCheckout()` validates `successRedirectUrl` and `cancelRedirectUrl` against `allowedOrigins` (`400 INVALID_REDIRECT_ORIGIN`), locks the user row `FOR UPDATE`, and rejects reused checkout `idempotencyKey` values with mismatched `skuCode` or `providerCode` (`409 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH`).
+  - **`[LOW-T06-01]`**: `redeemTimeExtension()` guards against `extensionSecondsAdded <= 0n` (`422 REDEEM_AMOUNT_TOO_SMALL`) before deducting any affiliate balance.
+- **Tests Executed & Results**: `14 / 14` integration tests passing in `backend/tests/billing_payments.test.ts` (`42 / 42` cumulative across `db_foundation`, `auth_rbac`, and `billing_payments`) on real PostgreSQL 16.6 TCP (`mt5_saas_test`).
+- **Known Issues / Remaining Risks**: Periodic background interval invocation of `sweepExpiredSubscriptions()` is wired into the server runtime alongside the job timeout sweeper in `TASK 09 / TASK 12`.
+- **Manual Actions Required**: Review production `VND` and `USD` SKU pricing before commercial launch.
+- **Recommended Next Task**: `TASK 08 — License & Device Management`.
