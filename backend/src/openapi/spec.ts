@@ -24,6 +24,12 @@ export function buildOpenApi31Spec() {
           bearerFormat:
             'EdDSA JWT (aud=mt5-agent) + X-Device-Id + X-Timestamp (±60s) + X-Nonce + X-Signature-Ed25519 over METHOD\\nPATH_WITH_QUERY\\nX-Device-Id\\nX-Timestamp\\nX-Nonce\\nSHA256_HEX(RAW_BODY)',
         },
+        CommodityAgentSignedAuth: {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat:
+            'EdDSA JWT (aud=commodity-agent) + X-Device-Id + X-Timestamp (±60s) + X-Nonce + X-Signature-Ed25519',
+        },
       },
     },
     paths: {
@@ -168,6 +174,36 @@ export function buildOpenApi31Spec() {
       },
       '/api/v1/admin/audit-logs': {
         get: { summary: 'Inspect SHA-256 hash-chained audit_logs & admin_actions with live chain verification', tags: ['Admin'], security: [{ WebBearerJwt: [] }], responses: { '200': { description: 'Audit ledger & chain status' } } },
+      },
+      '/api/v1/commodity/catalog': {
+        get: { summary: 'Versioned MXV Silver & Commodity contracts (SI5CO, SIL, XC, XB), 120% MXV margins, FND cutoffs & 3-Tier Capital Routing policies (Feature-Flagged)', tags: ['Commodity'], responses: { '200': { description: 'Commodity catalog' } } },
+      },
+      '/api/v1/commodity/overview': {
+        get: { summary: 'Tenant-isolated MXV accounts, active capital tiers, positions, orders & Bespoke Advisory profiles', tags: ['Commodity'], security: [{ WebBearerJwt: [] }], responses: { '200': { description: 'Tenant Commodity overview' } } },
+      },
+      '/api/v1/commodity/accounts': {
+        post: { summary: 'Register zero-secret Paper/Demo MXV Commodity account and compute 3-Tier Capital classification', tags: ['Commodity'], security: [{ WebBearerJwt: [] }], responses: { '201': { description: 'Account registered with signed APEX-CMDTY-POLICY-V1' } } },
+      },
+      '/api/v1/commodity/accounts/{accountId}/simulate-routing': {
+        post: { summary: 'Evaluate Silver-First 3-Tier Capital Suitability & Dynamic Silver Nano Down-Shift (SIL -> SI5CO)', tags: ['Commodity'], security: [{ WebBearerJwt: [] }], responses: { '200': { description: 'Routing verdict' } } },
+      },
+      '/api/v1/commodity/accounts/{accountId}/advisory/{profileId}/confirm': {
+        post: { summary: 'Customer confirmation of Tier-3 (> 500M VND) Bespoke Advisory Portfolio Mandate', tags: ['Commodity'], security: [{ WebBearerJwt: [] }], responses: { '200': { description: 'Mandate confirmed' } } },
+      },
+      '/api/v1/commodity/accounts/{accountId}/kill-switch': {
+        post: { summary: 'Latch/unlatch Commodity Kill-Switch and dispatch Emergency Close job', tags: ['Commodity'], security: [{ WebBearerJwt: [] }], responses: { '200': { description: 'Kill-switch updated' } } },
+      },
+      '/api/v1/commodity-agent/token/refresh': {
+        post: { summary: 'Rotate device session for Commodity Agent (mints aud=commodity-agent JWT + APEX-LEASE-V1)', tags: ['CommodityAgentGateway'], responses: { '200': { description: 'Rotated session' } } },
+      },
+      '/api/v1/commodity-agent/poll': {
+        post: { summary: 'Signed Commodity Agent poll for leases, APEX-CMDTY-POLICY-V1, MXV contract specs & CAS jobs', tags: ['CommodityAgentGateway'], security: [{ CommodityAgentSignedAuth: [] }], responses: { '200': { description: 'Commodity poll bundle' } } },
+      },
+      '/api/v1/commodity-agent/sync/state': {
+        post: { summary: 'Sync normalized futures orders (including UNKNOWN timeout reconciliation), fills, positions & redacted events', tags: ['CommodityAgentGateway'], security: [{ CommodityAgentSignedAuth: [] }], responses: { '200': { description: 'State synchronized' } } },
+      },
+      '/api/v1/admin/commodity/advisory-profiles': {
+        post: { summary: 'Publish audited Tier-3 (> 500M VND) Bespoke Advisory Portfolio Mandate (Requires ADMIN/SUPER_ADMIN + TOTP 2FA)', tags: ['AdminCommodity'], security: [{ WebBearerJwt: [] }], responses: { '201': { description: 'Advisory mandate published' } } },
       },
     },
   };

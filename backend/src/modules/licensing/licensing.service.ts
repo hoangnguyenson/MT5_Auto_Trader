@@ -144,13 +144,14 @@ export async function issueSignedEntitlementLeaseInsideTx(
     allowed_categories: string[];
     allow_ai_18d: boolean;
     allow_prop_firm_shield: boolean;
+    compiled_features: Record<string, unknown>;
     valid_until: Date | null;
   }>(
     `SELECT entitlement_version, effective_status, can_execute_new_trades,
             allow_demo_mt5, allow_real_mt5, max_demo_mt5_accounts, max_real_mt5_accounts,
             max_activated_devices, max_execution_agents, max_lot_size,
             allowed_strategies, allowed_categories, allow_ai_18d,
-            allow_prop_firm_shield, valid_until
+            allow_prop_firm_shield, compiled_features, valid_until
        FROM public.subscription_entitlement_snapshots
       WHERE user_id = $1 AND is_current = TRUE
       LIMIT 1`,
@@ -202,6 +203,10 @@ export async function issueSignedEntitlementLeaseInsideTx(
       ? Math.min(rawPlanMaxLot, globalSafety.maxLotCapCeiling).toFixed(2)
       : globalSafety.maxLotCapCeiling.toFixed(2);
 
+  const cf = snap?.compiled_features ?? {};
+  const liveGateApproved =
+    String(process.env.COMMODITY_LIVE_TRADING_APPROVED ?? '').toLowerCase() === 'true';
+
   const payload: EntitlementLeasePayload = {
     leaseId: uuidv7(),
     iss: 'apex-sniper-saas',
@@ -223,6 +228,25 @@ export async function issueSignedEntitlementLeaseInsideTx(
     allowedCategories: canExecute ? (snap?.allowed_categories ?? []) : [],
     allowAi18d: canExecute ? Boolean(snap?.allow_ai_18d) : false,
     allowPropFirmShield: canExecute ? Boolean(snap?.allow_prop_firm_shield) : false,
+    ...(cf.commodity_enabled !== undefined
+      ? {
+          commodity: {
+            enabled: Boolean(canExecute && cf.commodity_enabled),
+            allowPaper: Boolean(canExecute && cf.commodity_allow_paper),
+            allowDemo: Boolean(canExecute && cf.commodity_allow_demo),
+            allowLive: Boolean(canExecute && cf.commodity_allow_live && liveGateApproved),
+            maxCommodityAccounts: canExecute ? Number(cf.commodity_max_accounts ?? 0) : 0,
+            allowedCapitalTiers:
+              canExecute && Array.isArray(cf.commodity_allowed_tiers)
+                ? (cf.commodity_allowed_tiers as string[])
+                : [],
+            allowedProductGroups:
+              canExecute && Array.isArray(cf.commodity_allowed_product_groups)
+                ? (cf.commodity_allowed_product_groups as string[])
+                : [],
+          },
+        }
+      : {}),
     issuedAt: now.toISOString(),
     leaseExpiresAt: leaseExpiresAt.toISOString(),
     offlineGraceExpiresAt: offlineGraceExpiresAt.toISOString(),

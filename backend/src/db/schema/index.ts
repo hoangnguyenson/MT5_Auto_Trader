@@ -6,6 +6,7 @@ export * from './licensing.ts';
 export * from './mt5_agents.ts';
 export * from './jobs.ts';
 export * from './audit.ts';
+export * from './commodity.ts';
 
 export const CANONICAL_41_TABLES = [
   // Domain A — Identity & Access (9)

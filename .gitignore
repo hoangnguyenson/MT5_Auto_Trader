@@ -23,6 +23,7 @@ news_calendar_cache.json
 ai_training_buffer.npz
 
 # SaaS Backend Tooling, Local PostgreSQL 16 Data & Secrets
+.shrink/
 .tools/
 .pgdata-pg16/
 .pgdata-local/

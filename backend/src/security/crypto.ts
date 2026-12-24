@@ -188,9 +188,11 @@ export function verifyAccessJwt(token: string, nowEpochSec = Math.floor(Date.now
 // Ed25519 Device Access JWTs, Signed Entitlement Leases & Device PoP Signatures
 // ----------------------------------------------------------------------------
 
+export type AgentJwtAudience = 'mt5-agent' | 'commodity-agent';
+
 export interface DeviceAccessJwtClaims {
   iss: 'apex-sniper-saas';
-  aud: 'mt5-agent';
+  aud: AgentJwtAudience;
   sub: string;
   did: string;
   sid: string;
@@ -199,6 +201,16 @@ export interface DeviceAccessJwtClaims {
   jti: string;
   iat: number;
   exp: number;
+}
+
+export interface CommodityLeaseClaims {
+  enabled: boolean;
+  allowPaper: boolean;
+  allowDemo: boolean;
+  allowLive: boolean;
+  maxCommodityAccounts: number;
+  allowedCapitalTiers: string[];
+  allowedProductGroups: string[];
 }
 
 export interface EntitlementLeasePayload {
@@ -222,9 +234,64 @@ export interface EntitlementLeasePayload {
   allowedCategories: string[];
   allowAi18d: boolean;
   allowPropFirmShield: boolean;
+  commodity?: CommodityLeaseClaims;
   issuedAt: string;
   leaseExpiresAt: string;
   offlineGraceExpiresAt: string;
+}
+
+export interface CommodityRiskPolicyPayload {
+  policyId: string;
+  iss: 'apex-sniper-saas';
+  userId: string;
+  accountId: string;
+  policyVersion: number;
+  accountMode: 'PAPER' | 'DEMO' | 'LIVE';
+  liveTradingApproved: boolean;
+  killSwitchLatched: boolean;
+  assignedCapitalTier:
+    | 'TIER_1_NANO_UNDER_200M'
+    | 'TIER_2_MICRO_MINI_200M_500M'
+    | 'TIER_3_BESPOKE_OVER_500M';
+  tierRules: {
+    tier1MaxEquityVnd: string;
+    tier2MaxEquityVnd: string;
+    hysteresisBufferVnd: string;
+    allowedProductGroups: string[];
+    dynamicNanoDownshiftEnabled: boolean;
+    maxSingleContractMarginPct: string;
+    requiresAdvisorApproval: boolean;
+  };
+  riskLimits: {
+    riskPerTradePct: string;
+    dailyLossLimitPct: string;
+    maxDrawdownPct: string;
+    maxSimultaneousPositions: number;
+    maxExposurePerInstrumentPct: string;
+    maxConcurrentOrders: number;
+    maxPriceDeviationTicks: number;
+    maxQuoteAgeMs: number;
+    preFndCutoffHours: number;
+  };
+  advisoryMandate: {
+    profileVersion: number;
+    approvedSymbols: string[];
+    maxLotsPerSymbol: Record<string, number>;
+    advisorApproved: boolean;
+    customerConfirmed: boolean;
+    customerConfirmedAt: string | null;
+    checksumSha256: string;
+  } | null;
+  issuedAt: string;
+  expiresAt: string;
+}
+
+export interface SignedCommodityRiskPolicy {
+  kid: string;
+  alg: 'EdDSA';
+  payloadBase64Url: string;
+  signatureBase64Url: string;
+  payload: CommodityRiskPolicyPayload;
 }
 
 export interface SignedEntitlementLease {
@@ -290,6 +357,7 @@ export function signDeviceAccessJwt(params: {
   deviceSessionId: string;
   licenseId: string;
   entitlementVersion: number;
+  audience?: AgentJwtAudience;
   ttlSeconds?: number;
   nowEpochSec?: number;
 }): { token: string; expiresAt: Date } {
@@ -301,7 +369,7 @@ export function signDeviceAccessJwt(params: {
   const header = { alg: 'EdDSA', typ: 'JWT', kid };
   const payload: DeviceAccessJwtClaims = {
     iss: 'apex-sniper-saas',
-    aud: 'mt5-agent',
+    aud: params.audience ?? 'mt5-agent',
     sub: params.userId,
     did: params.deviceId,
     sid: params.deviceSessionId,
@@ -326,6 +394,7 @@ export function signDeviceAccessJwt(params: {
 export function verifyDeviceAccessJwt(
   token: string,
   nowEpochSec = Math.floor(Date.now() / 1000),
+  expectedAudience: AgentJwtAudience = 'mt5-agent',
 ): DeviceAccessJwtClaims {
   const parts = token.split('.');
   if (parts.length !== 3) {
@@ -357,7 +426,7 @@ export function verifyDeviceAccessJwt(
     throw new AppError(401, 'INVALID_DEVICE_TOKEN', 'Invalid device token signature.');
   }
 
-  if (claims.iss !== 'apex-sniper-saas' || claims.aud !== 'mt5-agent') {
+  if (claims.iss !== 'apex-sniper-saas' || claims.aud !== expectedAudience) {
     throw new AppError(401, 'INVALID_DEVICE_TOKEN', 'Invalid device token issuer or audience.');
   }
 
@@ -366,6 +435,46 @@ export function verifyDeviceAccessJwt(
   }
 
   return claims;
+}
+
+export function signCommodityRiskPolicy(
+  payload: CommodityRiskPolicyPayload,
+): SignedCommodityRiskPolicy {
+  const { privateKey, kid } = getLeaseEd25519Keys();
+  const payloadBase64Url = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signatureBase64Url = crypto
+    .sign(null, Buffer.from(`APEX-CMDTY-POLICY-V1.${payloadBase64Url}`, 'utf8'), privateKey)
+    .toString('base64url');
+  return {
+    kid,
+    alg: 'EdDSA',
+    payloadBase64Url,
+    signatureBase64Url,
+    payload,
+  };
+}
+
+export function verifyCommodityRiskPolicy(
+  payloadBase64Url: string,
+  signatureBase64Url: string,
+): CommodityRiskPolicyPayload {
+  const { publicKey } = getLeaseEd25519Keys();
+  const ok = crypto.verify(
+    null,
+    Buffer.from(`APEX-CMDTY-POLICY-V1.${payloadBase64Url}`, 'utf8'),
+    publicKey,
+    Buffer.from(signatureBase64Url, 'base64url'),
+  );
+  if (!ok) {
+    throw new AppError(
+      401,
+      'INVALID_COMMODITY_RISK_POLICY',
+      'Commodity risk policy signature invalid.',
+    );
+  }
+  return JSON.parse(
+    Buffer.from(payloadBase64Url, 'base64url').toString('utf8'),
+  ) as CommodityRiskPolicyPayload;
 }
 
 export function signEntitlementLease(payload: EntitlementLeasePayload): SignedEntitlementLease {

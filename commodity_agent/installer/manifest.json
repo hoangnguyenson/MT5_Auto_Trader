@@ -1,0 +1,29 @@
+{
+  "manifestSchemaVersion": 1,
+  "productName": "AutoCommodityTrader-MXV-Agent",
+  "agentDomain": "commodity-mxv",
+  "agentVersion": "1.0.0",
+  "pythonMinimumVersion": "3.11",
+  "defaultConnector": "PAPER_SIM",
+  "paperModeOnlyDefault": true,
+  "liveRoutingDefault": false,
+  "requiredComplianceGatesForLive": [
+    "GATE_A_BROKER_API_VERIFIED",
+    "GATE_B_MARKET_DATA_LICENSE_APPROVED",
+    "GATE_C_LEGAL_SIGN_OFF_COMPLETE",
+    "GATE_D_CONFORMANCE_AND_MEMBER_APPROVAL"
+  ],
+  "storageIsolation": {
+    "dpapiVaultFilename": "commodity_vault.dpapi",
+    "dpapiEntropyTag": "COMMODITY_MXV_AGENT_DPAPI_V1",
+    "sqliteWalFilename": "commodity_state.db",
+    "touchesExistingMt5Files": false
+  },
+  "updateAndRollbackPolicy": {
+    "signaturePrefix": "APEX-CMDTY-RELEASE-V1",
+    "hashAlgorithm": "SHA-256",
+    "signatureAlgorithm": "Ed25519",
+    "retainPriorVerifiedSlot": true,
+    "autoRollbackOnStartupHealthFailure": true
+  }
+}

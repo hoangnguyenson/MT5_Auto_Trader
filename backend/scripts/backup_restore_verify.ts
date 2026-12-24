@@ -110,6 +110,23 @@ export const POST_RESTORE_5_ROLE_ACL_SQL = `
   GRANT EXECUTE ON FUNCTION public.fn_create_desktop_handoff(UUID, CHAR, CHAR, VARCHAR, BOOLEAN, TIMESTAMPTZ) TO app_rw;
   GRANT EXECUTE ON FUNCTION public.fn_complete_desktop_handoff(CHAR, UUID) TO app_rw;
   GRANT EXECUTE ON FUNCTION public.fn_consume_desktop_handoff(CHAR, CHAR) TO app_rw;
+
+  DO $$
+  BEGIN
+    IF to_regclass('public.commodity_fills') IS NOT NULL THEN
+      REVOKE UPDATE, DELETE ON TABLE
+        public.commodity_fills,
+        public.commodity_execution_events,
+        public.commodity_execution_job_events
+      FROM app_rw;
+    END IF;
+    IF to_regprocedure('public.fn_redact_commodity_jsonb(jsonb)') IS NOT NULL THEN
+      GRANT EXECUTE ON FUNCTION public.fn_redact_commodity_jsonb(JSONB) TO app_rw;
+      GRANT EXECUTE ON FUNCTION public.fn_trg_redact_commodity_exec_event() TO app_rw;
+      GRANT EXECUTE ON FUNCTION public.fn_trg_enforce_commodity_order_unknown_guard() TO app_rw;
+    END IF;
+  END
+  $$;
 `;
 
 export interface BackupRestoreDrillResult {

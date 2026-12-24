@@ -1,7 +1,8 @@
 import { ensureLocalPg16 } from '../../scripts/ensure_local_pg16.ts';
 import { verifyAuditHashChain } from './audit.ts';
 import { createAppDatabasePool, withPrivilegedContext } from './client.ts';
-import { runMigrations } from './migrate.ts';
+import { seedCommodityDomain } from './commodity_seed.ts';
+import { runCommodityMigrations, runMigrations } from './migrate.ts';
 import {
   assertRuntimePoolLeastPrivilege,
   bootstrapDatabaseIfConfigured,
@@ -101,11 +102,23 @@ async function main() {
   if (cmd === 'migrate') {
     const res = await runMigrations();
     console.log('[db:migrate]', res);
+  } else if (cmd === 'migrate:commodity') {
+    const res = await runCommodityMigrations();
+    console.log('[db:migrate:commodity]', res);
   } else if (cmd === 'seed') {
     const pool = createAppDatabasePool(runtimeUrl);
     try {
       const summary = await seedDatabase(pool);
       console.log('[db:seed]', summary);
+    } finally {
+      await pool.end();
+    }
+  } else if (cmd === 'seed:commodity') {
+    const pool = createAppDatabasePool(runtimeUrl);
+    try {
+      await seedDatabase(pool);
+      const summary = await seedCommodityDomain(pool);
+      console.log('[db:seed:commodity]', summary);
     } finally {
       await pool.end();
     }

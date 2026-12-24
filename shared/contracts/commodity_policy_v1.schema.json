@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aurafx.io/schemas/commodity_policy_v1.schema.json",
+  "title": "APEX-CMDTY-POLICY-V1 Signed Commodity & Silver Capital-Tier Risk Policy",
+  "type": "object",
+  "required": [
+    "policyId",
+    "iss",
+    "userId",
+    "accountId",
+    "policyVersion",
+    "accountMode",
+    "liveTradingApproved",
+    "killSwitchLatched",
+    "assignedCapitalTier",
+    "tierRules",
+    "riskLimits",
+    "issuedAt",
+    "expiresAt"
+  ],
+  "properties": {
+    "policyId": { "type": "string" },
+    "iss": { "const": "apex-sniper-saas" },
+    "userId": { "type": "string" },
+    "accountId": { "type": "string" },
+    "policyVersion": { "type": "integer", "minimum": 1 },
+    "accountMode": { "enum": ["PAPER", "DEMO", "LIVE"] },
+    "liveTradingApproved": { "type": "boolean" },
+    "killSwitchLatched": { "type": "boolean" },
+    "assignedCapitalTier": {
+      "enum": [
+        "TIER_1_NANO_UNDER_200M",
+        "TIER_2_MICRO_MINI_200M_500M",
+        "TIER_3_BESPOKE_OVER_500M"
+      ]
+    },
+    "tierRules": {
+      "type": "object",
+      "required": [
+        "tier1MaxEquityVnd",
+        "tier2MaxEquityVnd",
+        "hysteresisBufferVnd",
+        "allowedProductGroups",
+        "dynamicNanoDownshiftEnabled",
+        "maxSingleContractMarginPct",
+        "requiresAdvisorApproval"
+      ],
+      "properties": {
+        "tier1MaxEquityVnd": { "type": "string", "pattern": "^[0-9]+$" },
+        "tier2MaxEquityVnd": { "type": "string", "pattern": "^[0-9]+$" },
+        "hysteresisBufferVnd": { "type": "string", "pattern": "^[0-9]+$" },
+        "allowedProductGroups": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "SILVER_NANO",
+              "SILVER_MICRO",
+              "AGRI_MINI",
+              "SILVER_STD",
+              "BESPOKE_OTHER"
+            ]
+          }
+        },
+        "dynamicNanoDownshiftEnabled": { "type": "boolean" },
+        "maxSingleContractMarginPct": { "type": "string" },
+        "requiresAdvisorApproval": { "type": "boolean" }
+      }
+    },
+    "riskLimits": {
+      "type": "object",
+      "required": [
+        "riskPerTradePct",
+        "dailyLossLimitPct",
+        "maxDrawdownPct",
+        "maxSimultaneousPositions",
+        "maxExposurePerInstrumentPct",
+        "maxConcurrentOrders",
+        "maxPriceDeviationTicks",
+        "maxQuoteAgeMs",
+        "preFndCutoffHours"
+      ],
+      "properties": {
+        "riskPerTradePct": { "type": "string" },
+        "dailyLossLimitPct": { "type": "string" },
+        "maxDrawdownPct": { "type": "string" },
+        "maxSimultaneousPositions": { "type": "integer", "minimum": 1 },
+        "maxExposurePerInstrumentPct": { "type": "string" },
+        "maxConcurrentOrders": { "type": "integer", "minimum": 1 },
+        "maxPriceDeviationTicks": { "type": "integer", "minimum": 1 },
+        "maxQuoteAgeMs": { "type": "integer", "minimum": 500 },
+        "preFndCutoffHours": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "advisoryMandate": {
+      "type": ["object", "null"],
+      "properties": {
+        "profileVersion": { "type": "integer", "minimum": 1 },
+        "approvedSymbols": { "type": "array", "items": { "type": "string" } },
+        "maxLotsPerSymbol": { "type": "object", "additionalProperties": { "type": "integer" } },
+        "advisorApproved": { "type": "boolean" },
+        "customerConfirmed": { "type": "boolean" },
+        "customerConfirmedAt": { "type": ["string", "null"] },
+        "checksumSha256": { "type": "string" }
+      }
+    },
+    "issuedAt": { "type": "string" },
+    "expiresAt": { "type": "string" }
+  }
+}

@@ -197,22 +197,6 @@ def _default_offline_accounts() -> List[Dict]:
     return []
 
 
-def translate_bot_verify_error(err_code: str) -> str:
-    code = str(err_code or "").strip()
-    up = code.upper()
-    if "INVALID_LICENSE_KEY" in up:
-        return "Mã bản quyền (License Key) không hợp lệ hoặc đã bị thu hồi trên Server."
-    if "SUBSCRIPTION_EXPIRED" in up:
-        return "Gói bản quyền của bạn trên Web đã hết hạn. Vui lòng gia hạn trên Web Dashboard để tiếp tục sử dụng!"
-    if "MT5_ACCOUNT_NOT_BOUND" in up:
-        return "Tài khoản MT5 hiện tại chưa được gắn vào License trên Web (hoặc bạn đã dùng hết số slot MT5 tối đa của gói)."
-    if "REAL_ACCOUNT_NOT_ALLOWED" in up:
-        return "Gói FREE chỉ cho phép chạy trên tài khoản MT5 Demo. Vui lòng nâng cấp gói BASIC hoặc PRO trên Web để chạy tài khoản Real!"
-    if "HWID_VPS_MISMATCH" in up:
-        return "Tài khoản MT5 này đang khóa bảo vệ trên một máy/VPS khác (sai mã HWID). Hãy vào Web Dashboard bấm [Reset VPS] để chuyển sang máy này!"
-    return code or "Server từ chối cấp phép hoạt động."
-
-
 class AuthAndServerSyncManager:
     """
     Quản lý Đăng Nhập, Phiên Token, Khóa Thiết Bị HWID & Ping Đồng Bộ 2 Chiều Với Web Server:

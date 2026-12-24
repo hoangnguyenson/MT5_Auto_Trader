@@ -38,12 +38,20 @@ import {
 } from './modules/trading/trading.routes.ts';
 import { TradingJobService } from './modules/trading/trading.service.ts';
 import { createUsersRouter } from './modules/users/users.routes.ts';
+import {
+  createAdminCommodityRouter,
+  createCommodityRouter,
+} from './modules/commodity/commodity.routes.ts';
+import { CommodityService } from './modules/commodity/commodity.service.ts';
+import { createCommodityAgentGatewayRouter } from './modules/commodity_agent_gateway/commodity_agent_gateway.routes.ts';
+import { CommodityAgentGatewayService } from './modules/commodity_agent_gateway/commodity_agent_gateway.service.ts';
 
 export interface AppDependencies {
   pool: pg.Pool;
   frontendOrigins?: string[];
   googleVerifier?: GoogleCodeExchangeVerifier;
   trustProxy?: boolean | number | string;
+  enableCommodityDomain?: boolean;
 }
 
 function parseTrustProxyEnv(raw: string | undefined): boolean | number | string {
@@ -178,6 +186,21 @@ export function createApp(deps: AppDependencies): Express {
   app.use('/api/v1/admin', createAdminLicensingRouter(deps.pool, licensingService));
   app.use('/api/v1/admin', createAdminTradingRouter(deps.pool, tradingService));
   app.use('/api/v1/admin', createAdminDashboardRouter(deps.pool, adminService));
+
+  const commodityEnabled =
+    deps.enableCommodityDomain ??
+    String(process.env.COMMODITY_DOMAIN_ENABLED ?? '').toLowerCase() === 'true';
+
+  if (commodityEnabled) {
+    const commodityService = new CommodityService(deps.pool);
+    const commodityAgentGatewayService = new CommodityAgentGatewayService(deps.pool);
+    app.use('/api/v1/commodity', createCommodityRouter(deps.pool, commodityService));
+    app.use(
+      '/api/v1/commodity-agent',
+      createCommodityAgentGatewayRouter(deps.pool, commodityAgentGatewayService),
+    );
+    app.use('/api/v1/admin', createAdminCommodityRouter(deps.pool, commodityService));
+  }
 
   app.use(notFoundHandler);
   app.use(globalErrorHandler);

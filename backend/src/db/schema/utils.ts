@@ -30,70 +30,6 @@ export const bytea = customType<{ data: Buffer; driverData: Buffer }>({
   },
 });
 
-export const USER_STATUSES = [
-  'PENDING_VERIFICATION',
-  'ACTIVE',
-  'SUSPENDED',
-  'DEACTIVATED',
-] as const;
-
-export const CURRENCIES = ['VND', 'USD'] as const;
-
-export const BILLING_MODELS = ['TRIAL', 'RECURRING', 'FIXED_DURATION'] as const;
-
-export const SUBSCRIPTION_STATUSES = [
-  'PENDING',
-  'ACTIVE',
-  'PAST_DUE',
-  'CANCELLED',
-  'EXPIRED',
-  'SUSPENDED',
-  'REFUNDED',
-  'SUPERSEDED',
-] as const;
-
-export const ORDER_TYPES = [
-  'INITIAL_CHECKOUT',
-  'RECURRING_RENEWAL',
-  'PLAN_UPGRADE',
-  'BILLING_MODEL_SWITCH',
-] as const;
-
-export const PAYMENT_STATUSES = [
-  'PENDING',
-  'PROCESSING',
-  'SUCCEEDED',
-  'FAILED',
-  'REFUNDED',
-  'CANCELLED',
-] as const;
-
-export const WEBHOOK_PROCESSING_STATUSES = [
-  'PROCESSING',
-  'SUCCEEDED',
-  'IGNORED_DUPLICATE',
-  'IGNORED_STALE',
-  'QUARANTINED_MISMATCH',
-  'FAILED',
-] as const;
-
-export const REFUND_STATUSES = [
-  'PENDING',
-  'PROCESSING',
-  'PENDING_MANUAL_SETTLEMENT',
-  'SUCCEEDED',
-  'FAILED',
-  'CANCELLED',
-] as const;
-
-export const AGENT_SHUTDOWN_POLICIES = [
-  'DRAIN_AND_PROTECT',
-  'PAUSE_ONLY',
-  'FLATTEN_BOT_ON_KILL_SWITCH',
-  'CLOSE_BOT_POSITIONS_MARKET',
-  'LEAVE_AT_BROKER_SL_TP',
-] as const;
-
 /**
  * Exact 7 production strategy identifiers from `d:\MT5_Auto_Trader\config.py:20-28` (`TD-05` aligned).
  */
@@ -113,28 +49,4 @@ export const CANONICAL_CATEGORIES = [
   'INDEX',
   'ENERGY',
   'CRYPTO',
-] as const;
-
-export const EXECUTION_JOB_STATUSES = [
-  'CREATED',
-  'QUEUED',
-  'DELIVERED',
-  'ACKNOWLEDGED',
-  'VALIDATING',
-  'EXECUTING',
-  'SUCCEEDED',
-  'FAILED',
-  'UNKNOWN',
-  'CANCELLED',
-  'EXPIRED',
-] as const;
-
-export const EXECUTION_JOB_TYPES = [
-  'START_AUTO_TRADE',
-  'STOP_AUTO_TRADE',
-  'APPLY_CONFIG',
-  'KILL_SWITCH_FLATTEN_BOT',
-  'KILL_SWITCH_FLATTEN_ALL',
-  'CLOSE_BOT_POSITION',
-  'RECONCILE_ACCOUNT',
 ] as const;
